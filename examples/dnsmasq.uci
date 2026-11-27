@@ -1,0 +1,12 @@
+# DNS counters from `ubus call dnsmasq metrics`; the derive type turns
+# them into rates per second.
+config plugin 'ubus'
+	option enable '1'
+
+config ubus_query 'dnsmasq'
+	option object 'dnsmasq'
+	option method 'metrics'
+	list value 'dns_queries_forwarded derive queries_forwarded'
+	list value 'dns_local_answered derive local_answered'
+	list value 'dns_cache_inserted derive cache_inserted'
+	list value 'dns_unanswered derive unanswered'

@@ -1,0 +1,9 @@
+# How long the wan interface has been up, from
+# `ubus call network.interface.wan status`.
+config plugin 'ubus'
+	option enable '1'
+
+config ubus_query 'wan'
+	option object 'network.interface.wan'
+	option method 'status'
+	list value 'uptime uptime'

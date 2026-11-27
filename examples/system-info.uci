@@ -1,0 +1,13 @@
+# Memory and uptime from `ubus call system info`.
+# Add to /etc/config/collectd, then: /etc/init.d/collectd restart
+config plugin 'ubus'
+	option enable '1'
+
+config ubus_query 'system'
+	option object 'system'
+	option method 'info'
+	list value 'memory.free memory'
+	list value 'memory.available memory'
+	list value 'memory.buffered memory'
+	list value 'memory.shared memory'
+	list value 'uptime uptime'

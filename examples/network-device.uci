@@ -1,0 +1,14 @@
+# Byte and packet counters of one device, from
+# `ubus call network.device status '{"name":"eth0"}'`; the derive type
+# turns the counters into rates. Change "eth0" to your device.
+config plugin 'ubus'
+	option enable '1'
+
+config ubus_query 'eth0'
+	option object 'network.device'
+	option method 'status'
+	option args '{"name":"eth0"}'
+	list value 'statistics.rx_bytes derive rx_bytes'
+	list value 'statistics.tx_bytes derive tx_bytes'
+	list value 'statistics.rx_packets derive rx_packets'
+	list value 'statistics.tx_packets derive tx_packets'
