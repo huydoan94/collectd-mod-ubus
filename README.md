@@ -1,0 +1,155 @@
+# collectd-mod-ubus
+
+A collectd plugin for OpenWrt that reads numbers from ubus, the system bus
+that OpenWrt services answer on (`ubus call system info`,
+`ubus call network.device status`, …). You pick objects, methods and fields
+in configuration; collectd then sends the values wherever its output plugins
+point: `network`, `csv`, `rrdtool`, `mqtt`, `write_http` and others.
+
+No code is needed to read a new object: if `ubus call` shows a number, the
+plugin can collect it.
+
+Status: in development, to be proposed to `openwrt/packages` as
+`collectd-mod-ubus`. Licence: MIT.
+
+## Quick start (UCI)
+
+1. Install `collectd` and `collectd-mod-ubus` from the same build.
+2. OpenWrt's default `/etc/config/collectd` uses the hand-written
+   `/etc/collectd.conf` instead of UCI. Switch to UCI:
+
+   ```sh
+   uci delete collectd.globals.alt_config_file
+   uci commit collectd
+   ```
+
+3. Add a query, for example memory and uptime (from
+   [`examples/system-info.uci`](examples/system-info.uci)):
+
+   ```sh
+   uci set collectd.ubus=plugin
+   uci set collectd.ubus.enable=1
+   uci set collectd.system=ubus_query
+   uci set collectd.system.object=system
+   uci set collectd.system.method=info
+   uci add_list collectd.system.value='memory.free memory'
+   uci add_list collectd.system.value='uptime uptime'
+   uci commit collectd
+   /etc/init.d/collectd restart
+   ```
+
+   Enable an output plugin as well (for example `network` or `csv`), or
+   collectd collects the values but writes them nowhere.
+
+## Finding paths
+
+Run the call by hand and read the path off the reply:
+
+```sh
+ubus call system info
+# { "uptime": 6689, "memory": { "total": 238059520, "free": 80130048, ... } }
+```
+
+- `uptime` is the path to the top-level `uptime`.
+- `memory.free` is the path to `free` inside `memory`.
+- `clients.0.signal` reads `signal` of the first element of an array
+  `clients`.
+- One key may be `*`: `radios.*.load` reads `load` of every entry of
+  `radios`, and each entry becomes its own series (`radio-phy0`,
+  `radio-phy1`, …).
+
+Only numbers are collected (booleans as 0 or 1). Strings, tables, missing
+fields and values that do not fit the type are skipped.
+
+## UCI reference (`/etc/config/collectd`)
+
+```
+config plugin 'ubus'
+	option enable '1'
+	option Timeout '2000'        # ms per call, default 2000
+	option Socket '/var/run/ubus/ubus.sock'   # default: the libubus default
+
+config ubus_query 'system'      # the section name is the query name
+	option enable '1'            # default 1
+	option object 'system'       # required
+	option method 'info'         # required
+	option args '{"name":"eth0"}'  # optional JSON object sent with the call
+	option interval '30'         # seconds, default: collectd's interval
+	list value 'memory.free memory'
+	list value 'uptime uptime'
+```
+
+Each `value` is `<path> <type> [<type_instance> [<plugin_instance>]]`:
+
+| Part | Meaning |
+| --- | --- |
+| path | where the number is, as above |
+| type | a type from collectd's `types.db` with one value: `gauge`, `derive` (counters, turned into rates), `memory`, `uptime`, `percent`, `bytes`, `signal_power`, … |
+| type_instance | default: the last key of the path that is not `*`, or empty when that key equals the type |
+| plugin_instance | default: the query name; with a `*` in the path, `-<matched key>` is appended |
+
+## collectd.conf reference
+
+The same settings in collectd's own syntax, for `/etc/collectd.conf`:
+
+```apache
+LoadPlugin ubus
+<Plugin ubus>
+  Timeout 2000
+  <Query "eth0">
+    Object "network.device"
+    Method "status"
+    Args "{\"name\":\"eth0\"}"
+    Interval 30
+    <Value>
+      Path "statistics.rx_bytes"
+      Type "derive"
+      TypeInstance "rx_bytes"
+      # PluginInstance "lan"
+    </Value>
+  </Query>
+</Plugin>
+```
+
+## Names
+
+Values are dispatched as
+`<host>/ubus-<plugin_instance>/<type>-<type_instance>`, for example
+`router/ubus-system/memory-free`. Characters other than letters, digits,
+`.`, `_` and `-` in instances become `_` (a MAC address `aa:bb:…` becomes
+`aa_bb_…`). Two values of one query that would always get the same name are
+a configuration error.
+
+## Examples
+
+Ready-made configurations, as UCI (`.uci`) and as `collectd.conf` blocks
+(`.conf`), in [`examples/`](examples/):
+
+| Example | Reads |
+| --- | --- |
+| `system-info` | free, available, buffered and shared memory; uptime |
+| `network-interface` | how long `wan` has been up |
+| `network-device` | byte and packet rates of one device (uses `args`) |
+| `dnsmasq` | DNS query and cache rates |
+
+## Behaviour when things go wrong
+
+- **ubusd down or restarted:** the plugin reconnects on the next read. It
+  logs one warning when a query starts failing and one info line when it
+  recovers, not one per interval.
+- **Object missing** (for example a service not running): same, one warning
+  and one recovery line.
+- **Slow method:** each call waits at most `Timeout`; then the query skips
+  that interval.
+- **Invalid query** (unknown type, bad path, bad `args`, missing field,
+  `Timeout` not shorter than the interval): an error names the query and the
+  problem; that query is ignored and the others run.
+- **Limit:** looking up an object and connecting are answered by ubusd itself
+  and libubus gives them no timeout, so a ubusd that is alive but stopped
+  would hold up reads until it runs again.
+
+## Development
+
+See [`docs/agents/build-and-test.md`](docs/agents/build-and-test.md):
+`make check` runs the unit tests, a strict-warnings build, the style check
+and an integration test against a real `ubusd` and collectd on the host.
