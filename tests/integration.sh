@@ -1,0 +1,373 @@
+#!/bin/sh
+# Host integration test: real ubusd, tests/fake_object and collectd with the
+# ubus, csv and logfile plugins, all from build/. Each case has its own
+# directory under build/it/ and is bounded by CASE_TIMEOUT seconds.
+# Usage: sh tests/integration.sh [CASE...]   (default: all cases)
+set -u
+
+# ubusd lets only root register objects without root-owned ACL files; a user
+# namespace makes the test processes uid 0 without real privileges.
+if [ "$(id -u)" != 0 ] && [ -z "${IT_IN_NS:-}" ]; then
+	command -v unshare >/dev/null && unshare -r true 2>/dev/null || {
+		echo "integration: CANNOT TEST: needs root or unprivileged user namespaces (unshare -r)"
+		exit 1
+	}
+	IT_IN_NS=1 exec unshare -r sh "$0" "$@"
+fi
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+build=$repo/build
+host=$build/host
+tree=$build/collectd-ubus
+fake=$build/fake_object
+export LD_LIBRARY_PATH="$host/lib"
+# Leaks are checked by the unit tests; collectd's own exit path is not ours.
+export ASAN_OPTIONS=detect_leaks=0:abort_on_error=0 UBSAN_OPTIONS=halt_on_error=1
+failures=0
+pids=
+
+fail() {
+	printf 'FAIL %s: %s\n' "$case" "$*"
+	failures=$((failures + 1))
+	case_failed=1
+}
+
+start() { # NAME COMMAND... ; runs in background, remembers the pid in pid_NAME
+	name=$1
+	shift
+	"$@" >>"$dir/$name.out" 2>&1 &
+	eval "pid_$name=$!"
+	pids="$pids $!"
+}
+
+stop() { # NAME
+	eval "p=\${pid_$1:-}"
+	[ -n "$p" ] || return 0
+	kill "$p" 2>/dev/null
+	wait "$p" 2>/dev/null
+	eval "pid_$1="
+}
+
+stop_all() {
+	for p in $pids; do kill "$p" 2>/dev/null; done
+	for p in $pids; do wait "$p" 2>/dev/null; done
+	pids=
+}
+
+# wait_for SECONDS 'shell condition': polls every 0.2 s, bounded.
+wait_for() {
+	limit=$(($1 * 5))
+	i=0
+	while [ "$i" -lt "$limit" ]; do
+		eval "$2" && return 0
+		sleep 0.2
+		i=$((i + 1))
+	done
+	return 1
+}
+
+start_ubusd() {
+	rm -f "$dir/ubus.sock"
+	start ubusd "$host/sbin/ubusd" -s "$dir/ubus.sock"
+	wait_for 5 '[ -S "$dir/ubus.sock" ]' || fail "ubusd did not start"
+}
+
+start_object() { # NAME OBJECT REPLY_JSON
+	object=$2
+	start "$1" "$fake" "$dir/ubus.sock" "$object" "$3"
+	wait_for 5 '"$host/bin/ubus" -s "$dir/ubus.sock" list "$object" >/dev/null 2>&1' ||
+		fail "object $object did not appear"
+}
+
+# write_conf BODY: a collectd config with the ubus block BODY.
+write_conf() {
+	cat >"$dir/collectd.conf" <<CONF
+Hostname "it"
+FQDNLookup false
+Interval 1
+ReadThreads 2
+BaseDir "$dir"
+PIDFile "$dir/collectd.pid"
+PluginDir "$tree/.libs"
+TypesDB "$tree/src/types.db"
+LoadPlugin logfile
+<Plugin logfile>
+  LogLevel "info"
+  File "$dir/collectd.log"
+  PrintSeverity true
+</Plugin>
+LoadPlugin csv
+<Plugin csv>
+  DataDir "$dir/csv"
+</Plugin>
+LoadPlugin ubus
+<Plugin ubus>
+  Socket "$dir/ubus.sock"
+  Timeout 500
+$1
+</Plugin>
+CONF
+}
+
+start_collectd() { start collectd "$tree/collectd" -f -C "$dir/collectd.conf"; }
+
+# csv_last PLUGIN_INSTANCE TYPE_INSTANCE: last value written, or empty.
+csv_last() {
+	f=$(ls "$dir/csv/it/ubus-$1/$2"-* 2>/dev/null | tail -n 1)
+	[ -n "$f" ] && tail -n 1 "$f" | cut -d, -f2
+}
+
+csv_lines() {
+	f=$(ls "$dir/csv/it/ubus-$1/$2"-* 2>/dev/null | tail -n 1)
+	if [ -n "$f" ]; then n=$(grep -vc epoch "$f"); else n=0; fi
+	echo "${n:-0}"
+}
+
+log_count() { # SEVERITY PATTERN
+	n=$(grep -c "\[$1\] ubus plugin: .*$2" "$dir/collectd.log" 2>/dev/null)
+	echo "${n:-0}"
+}
+
+json() { printf '%s\n' "$2" >"$dir/$1"; }
+
+system_json='{"uptime": 1234, "memory": {"free": 4096, "total": 8192}, "radios": {"phy0": {"load": 12}, "phy1": {"load": 40}}}'
+basic_queries='  <Query "test">
+    Object "test"
+    Method "get"
+    <Value>
+      Path "memory.free"
+      Type "gauge"
+    </Value>
+    <Value>
+      Path "uptime"
+      Type "uptime"
+    </Value>
+    <Value>
+      Path "radios.*.load"
+      Type "percent"
+    </Value>
+  </Query>'
+
+case_basic() {
+	json reply.json "$system_json"
+	start_ubusd
+	start_object test test "$dir/reply.json"
+	write_conf "$basic_queries"
+	start_collectd
+	wait_for 10 '[ "$(csv_last test-phy1 percent-load)" = "40.000000" ]' ||
+		fail "no percent-load for phy1"
+	[ "$(csv_last test gauge-free)" = "4096.000000" ] || fail "gauge-free is '$(csv_last test gauge-free)'"
+	[ "$(csv_last test uptime)" = "1234.000000" ] || fail "uptime is '$(csv_last test uptime)'"
+	[ "$(csv_last test-phy0 percent-load)" = "12.000000" ] || fail "phy0 load wrong"
+}
+
+case_args() {
+	json reply.json '{"uptime": 1}'
+	start_ubusd
+	start_object test test "$dir/reply.json"
+	write_conf '  <Query "args">
+    Object "test"
+    Method "get"
+    Args "{\"n\": 42}"
+    <Value>
+      Path "echo"
+      Type "gauge"
+    </Value>
+  </Query>'
+	start_collectd
+	wait_for 10 '[ "$(csv_last args gauge-echo)" = "42.000000" ]' ||
+		fail "echo is '$(csv_last args gauge-echo)'"
+}
+
+case_object_missing() {
+	json reply.json "$system_json"
+	start_ubusd
+	start_object test test "$dir/reply.json"
+	write_conf "$basic_queries
+  <Query \"missing\">
+    Object \"nosuch\"
+    Method \"get\"
+    <Value>
+      Path \"x\"
+      Type \"gauge\"
+    </Value>
+  </Query>"
+	start_collectd
+	wait_for 10 '[ "$(csv_lines test gauge-free)" -ge 5 ]' || fail "test values stopped"
+	[ "$(log_count warning 'missing')" = 1 ] ||
+		fail "expected 1 warning for missing, got $(log_count warning 'missing')"
+}
+
+# resumed PLUGIN_INSTANCE TYPE_INSTANCE: waits until 2 new lines arrive.
+resumed() {
+	r_pi=$1 r_ti=$2
+	before=$(csv_lines "$r_pi" "$r_ti")
+	wait_for 10 '[ "$(csv_lines "$r_pi" "$r_ti")" -ge $((before + 2)) ]'
+}
+
+case_object_restart() {
+	json reply.json "$system_json"
+	start_ubusd
+	start_object test test "$dir/reply.json"
+	write_conf "$basic_queries"
+	start_collectd
+	wait_for 10 '[ "$(csv_lines test gauge-free)" -ge 2 ]' || fail "no values before restart"
+	stop test
+	sleep 2
+	start_object test test "$dir/reply.json"
+	resumed test gauge-free || fail "values did not resume after object restart"
+}
+
+case_ubusd_restart() {
+	json reply.json "$system_json"
+	start_ubusd
+	start_object test test "$dir/reply.json"
+	write_conf "$basic_queries"
+	start_collectd
+	wait_for 10 '[ "$(csv_lines test gauge-free)" -ge 2 ]' || fail "no values before restart"
+	stop test
+	stop ubusd
+	sleep 3
+	start_ubusd
+	start_object test test "$dir/reply.json"
+	resumed test gauge-free || fail "values did not resume after ubusd restart"
+	[ "$(log_count warning 'test')" = 1 ] || fail "expected 1 warning, got $(log_count warning 'test')"
+	[ "$(log_count warning 'test.*Connection failed')" = 1 ] ||
+		fail "lost connection not reported as 'Connection failed'"
+	[ "$(log_count info 'test.*recovered')" = 1 ] || fail "expected 1 recovery info"
+}
+
+case_ubusd_late() {
+	json reply.json "$system_json"
+	write_conf "$basic_queries"
+	start_collectd
+	sleep 3
+	start_ubusd
+	start_object test test "$dir/reply.json"
+	wait_for 10 '[ "$(csv_lines test gauge-free)" -ge 2 ]' || fail "no values after late ubusd"
+	[ "$(log_count warning 'test')" = 1 ] || fail "expected 1 warning, got $(log_count warning 'test')"
+	[ "$(log_count info 'test.*recovered')" = 1 ] || fail "expected 1 recovery info"
+}
+
+case_timeout() {
+	json reply.json "$system_json"
+	start_ubusd
+	start_object test test "$dir/reply.json"
+	start_object slowobj slowobj "$dir/reply.json"
+	write_conf "  Timeout 200
+$basic_queries
+  <Query \"slow\">
+    Object \"slowobj\"
+    Method \"slow\"
+    Args \"{\\\"ms\\\": 1500}\"
+    <Value>
+      Path \"uptime\"
+      Type \"uptime\"
+    </Value>
+  </Query>"
+	start_collectd
+	sleep 6
+	n=$(csv_lines test gauge-free)
+	[ "$n" -ge 4 ] || fail "fast query delayed: $n values in 6 s"
+	[ "$(csv_lines slow uptime)" = 0 ] || fail "slow query dispatched despite timeout"
+	[ "$(log_count warning 'slow')" = 1 ] || fail "expected 1 timeout warning, got $(log_count warning 'slow')"
+}
+
+# bad CONF_BODY PATTERN: collectd -T must log an ERROR matching PATTERN.
+bad() {
+	write_conf "$1"
+	: >"$dir/collectd.log"
+	"$tree/collectd" -T -C "$dir/collectd.conf" >"$dir/t.out" 2>&1
+	grep -q "\[error\] ubus plugin: .*$2" "$dir/collectd.log" ||
+		fail "no error matching '$2' for: $(echo "$1" | tr -s ' \n' ' ')"
+}
+
+case_bad_config() {
+	q='  <Query "q">
+    Object "test"
+    Method "get"'
+	bad "$q
+    <Value>
+      Path \"x\"
+      Type \"nosuchtype\"
+    </Value>
+  </Query>" 'nosuchtype'
+	bad "$q
+    <Value>
+      Path \"x\"
+      Type \"if_octets\"
+    </Value>
+  </Query>" 'if_octets'
+	bad "  Timeout 1000
+$q
+    <Value>
+      Path \"x\"
+      Type \"gauge\"
+    </Value>
+  </Query>" 'Timeout'
+	bad "$q
+    Args \"{bad\"
+    <Value>
+      Path \"x\"
+      Type \"gauge\"
+    </Value>
+  </Query>" 'Args'
+	bad "$q
+    <Value>
+      Type \"gauge\"
+    </Value>
+  </Query>" 'Path'
+	bad "$q
+    <Value>
+      Path \"a..b\"
+      Type \"gauge\"
+    </Value>
+  </Query>" 'a\.\.b'
+	bad '  <Query "q">
+    Method "get"
+    <Value>
+      Path "x"
+      Type "gauge"
+    </Value>
+  </Query>' 'Object'
+	bad "$q
+  </Query>" 'Value'
+	bad "$q
+    <Value>
+      Path \"x\"
+      Type \"gauge\"
+    </Value>
+    <Value>
+      Path \"x\"
+      Type \"gauge\"
+    </Value>
+  </Query>" 'both'
+	bad "$q
+    Colour \"red\"
+    <Value>
+      Path \"x\"
+      Type \"gauge\"
+    </Value>
+  </Query>" 'Colour'
+}
+
+all="basic args object_missing object_restart ubusd_restart ubusd_late timeout bad_config"
+[ ! -x "$tree/collectd" ] || [ ! -f "$tree/.libs/ubus.so" ] && {
+	echo "integration: CANNOT TEST: build with tools/host-collectd.sh first"
+	exit 1
+}
+trap 'stop_all' 0 INT TERM
+for case in ${*:-$all}; do
+	dir=$build/it/$case
+	rm -rf "$dir"
+	mkdir -p "$dir"
+	case_failed=0
+	"case_$case"
+	stop_all
+	[ "$case_failed" = 0 ] && printf 'PASS %s\n' "$case"
+done
+if [ "$failures" -gt 0 ]; then
+	echo "integration: $failures failure(s); logs in build/it/<case>/"
+	exit 1
+fi
+echo "integration: all passed"

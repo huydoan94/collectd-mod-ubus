@@ -1,0 +1,223 @@
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -2157,6 +2157,13 @@ ubi_la_LDFLAGS = $(PLUGIN_LDFLAGS)
+ ubi_la_LIBADD = libignorelist.la
+ endif
+ 
++if BUILD_PLUGIN_UBUS
++pkglib_LTLIBRARIES += ubus.la
++ubus_la_SOURCES = src/ubus.c
++ubus_la_LDFLAGS = $(PLUGIN_LDFLAGS)
++ubus_la_LIBADD = -lubus -lblobmsg_json -lubox
++endif
++
+ if BUILD_PLUGIN_UNIXSOCK
+ pkglib_LTLIBRARIES += unixsock.la
+ unixsock_la_SOURCES = src/unixsock.c
+--- a/README
++++ b/README
+@@ -474,6 +474,10 @@ Features
+       Reads the count of bad physical eraseblocks and the current
+       maximum erase counter value on UBI volumes.
+ 
++    - ubus
++      Calls methods of OpenWrt's ubus objects and reads numeric fields of
++      their replies.
++
+     - uptime
+       System uptime statistics.
+ 
+--- a/configure.ac
++++ b/configure.ac
+@@ -719,6 +719,18 @@ AC_CHECK_LIB([iwinfo], [iwinfo_backend],
+     [with_iwinfo="no (libiwinfo not found)"]
+ )
+ 
++# For the ubus plugin
++AC_CHECK_LIB([ubus], [ubus_connect],
++    [with_libubus="yes"],
++    [with_libubus="no (libubus not found)"]
++)
++if test "x$with_libubus" = "xyes"; then
++  AC_CHECK_LIB([blobmsg_json], [blobmsg_add_json_from_string],
++      [with_libubus="yes"],
++      [with_libubus="no (libblobmsg_json not found)"]
++  )
++fi
++
+ #
+ # Checks for typedefs, structures, and compiler characteristics.
+ #
+@@ -6754,6 +6766,7 @@ plugin_ted="no"
+ plugin_thermal="no"
+ plugin_turbostat="no"
+ plugin_ubi="no"
++plugin_ubus="no"
+ plugin_uptime="no"
+ plugin_users="no"
+ plugin_virt="no"
+@@ -7286,6 +7299,7 @@ AC_PLUGIN([threshold],           [yes],
+ AC_PLUGIN([tokyotyrant],         [$with_libtokyotyrant],      [TokyoTyrant database statistics])
+ AC_PLUGIN([turbostat],           [$plugin_turbostat],         [Advanced statistic on Intel cpu states])
+ AC_PLUGIN([ubi],                 [$plugin_ubi],               [UBIFS statistics])
++AC_PLUGIN([ubus],                [$with_libubus],             [ubus method values])
+ AC_PLUGIN([unixsock],            [yes],                       [Unixsock communication plugin])
+ AC_PLUGIN([uptime],              [$plugin_uptime],            [Uptime statistics])
+ AC_PLUGIN([users],               [$plugin_users],             [User statistics])
+@@ -7576,6 +7590,7 @@ AC_MSG_RESULT([    oracle  . . . . . . .
+ AC_MSG_RESULT([    protobuf-c  . . . . . $have_protoc_c])
+ AC_MSG_RESULT([    protoc 3  . . . . . . $have_protoc3])
+ AC_MSG_RESULT([    iwinfo  . . . . . . . $with_iwinfo])
++AC_MSG_RESULT([    libubus . . . . . . . $with_libubus])
+ AC_MSG_RESULT()
+ AC_MSG_RESULT([  Features:])
+ AC_MSG_RESULT([    daemon mode . . . . . $enable_daemon])
+@@ -7737,6 +7752,7 @@ AC_MSG_RESULT([    threshold . . . . . .
+ AC_MSG_RESULT([    tokyotyrant . . . . . $enable_tokyotyrant])
+ AC_MSG_RESULT([    turbostat . . . . . . $enable_turbostat])
+ AC_MSG_RESULT([    ubi . . . . . . . . . $enable_ubi])
++AC_MSG_RESULT([    ubus  . . . . . . . . $enable_ubus])
+ AC_MSG_RESULT([    unixsock  . . . . . . $enable_unixsock])
+ AC_MSG_RESULT([    uptime  . . . . . . . $enable_uptime])
+ AC_MSG_RESULT([    users . . . . . . . . $enable_users])
+--- a/src/collectd.conf.in
++++ b/src/collectd.conf.in
+@@ -222,6 +222,7 @@
+ #@BUILD_PLUGIN_THERMAL_TRUE@LoadPlugin thermal
+ #@BUILD_PLUGIN_TOKYOTYRANT_TRUE@LoadPlugin tokyotyrant
+ #@BUILD_PLUGIN_TURBOSTAT_TRUE@LoadPlugin turbostat
++#@BUILD_PLUGIN_UBUS_TRUE@LoadPlugin ubus
+ #@BUILD_PLUGIN_UNIXSOCK_TRUE@LoadPlugin unixsock
+ #@BUILD_PLUGIN_UPTIME_TRUE@LoadPlugin uptime
+ #@BUILD_PLUGIN_USERS_TRUE@LoadPlugin users
+@@ -1899,6 +1900,22 @@
+ #	IgnoreSelected false
+ #</Plugin>
+ 
++#<Plugin ubus>
++#	Timeout 2000
++#	<Query "system">
++#		Object "system"
++#		Method "info"
++#		<Value>
++#			Path "memory.free"
++#			Type "memory"
++#		</Value>
++#		<Value>
++#			Path "uptime"
++#			Type "uptime"
++#		</Value>
++#	</Query>
++#</Plugin>
++
+ #<Plugin unixsock>
+ #	SocketFile "@prefix@/var/run/@PACKAGE_NAME@-unixsock"
+ #	SocketGroup "collectd"
+--- a/src/collectd.conf.pod
++++ b/src/collectd.conf.pod
+@@ -10043,6 +10043,105 @@ matched.
+ 
+ =back
+ 
++=head2 Plugin C<ubus>
++
++The I<ubus plugin> calls methods of objects on OpenWrt's ubus and dispatches
++numeric fields of the replies. Each B<Query> block is one method call, made
++once per interval; each B<Value> block inside it picks one field.
++
++  <Plugin ubus>
++    Timeout 2000
++    <Query "system">
++      Object "system"
++      Method "info"
++      <Value>
++        Path "memory.free"
++        Type "memory"
++      </Value>
++    </Query>
++    <Query "radio">
++      Object "iwinfo"
++      Method "info"
++      Args "{\"device\":\"phy0-ap0\"}"
++      <Value>
++        Path "quality"
++        Type "gauge"
++      </Value>
++    </Query>
++  </Plugin>
++
++=over 4
++
++=item B<Socket> I<Path>
++
++Path of the ubus socket. Default: the libubus default.
++
++=item B<Timeout> I<Milliseconds>
++
++How long to wait for each reply. Must be shorter than the query's interval.
++Default: B<2000>.
++
++=item E<lt>B<Query> I<Name>E<gt>
++
++A method call. I<Name> is the default plugin instance of its values.
++
++=over 4
++
++=item B<Object> I<Object>
++
++The ubus object, as C<ubus list> shows it. Required.
++
++=item B<Method> I<Method>
++
++The method to call. Required.
++
++=item B<Args> I<JSON>
++
++A JSON object sent as the call's arguments. Default: no arguments.
++
++=item B<Interval> I<Seconds>
++
++How often to call the method. Default: the global interval.
++
++=item E<lt>B<Value>E<gt>
++
++One field of the reply. At least one is required.
++
++=over 4
++
++=item B<Path> I<Key.Key...>
++
++Dot-separated keys from the top of the reply to a number; array elements are
++selected by index (C<clients.0.signal>). One key may be B<*>: it matches every
++key of a table, or every element of an array, at that level, and the matched
++key is appended to the plugin instance (C<radio-phy0>). Strings, tables and
++missing fields are skipped. Required.
++
++=item B<Type> I<Type>
++
++The type from F<types.db>; it must have exactly one data source. Booleans
++read as 0 or 1; negative numbers are not dispatched for COUNTER or ABSOLUTE
++types. Required.
++
++=item B<TypeInstance> I<Instance>
++
++Default: the last key of B<Path> that is not B<*>, or empty when that key
++equals B<Type>.
++
++=item B<PluginInstance> I<Instance>
++
++Default: the query name.
++
++=back
++
++=back
++
++=back
++
++Characters other than letters, digits, C<.>, C<_> and C<-> in instances are
++replaced with C<_>. Two values of one query that would always get the same
++name are a configuration error.
++
+ =head2 Plugin C<unixsock>
+ 
+ =over 4
