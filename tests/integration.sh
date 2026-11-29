@@ -304,8 +304,8 @@ case_ubusd_frozen() {
 	start_collectd
 	wait_for 10 '[ "$(csv_lines test gauge-free)" -ge 2 ]' || fail "no values at start"
 	kill -STOP "$pid_ubusd"
-	wait_for 10 '[ "$(log_count warning "test.*timed out")" -ge 1 ]' ||
-		fail "no timeout while ubusd was frozen"
+	wait_for 10 '[ "$(log_count warning "test.*still waiting")" -ge 1 ]' ||
+		fail "no warning while ubusd was frozen"
 	kill -CONT "$pid_ubusd"
 	resumed test gauge-free || fail "values did not resume"
 	[ "$(log_count info 'test.*recovered')" -ge 1 ] || fail "no recovery logged"
@@ -382,6 +382,9 @@ case_ubusd_late() {
 	[ "$(log_count info 'test.*recovered')" = 1 ] || fail "expected 1 recovery info"
 }
 
+# A method slower than Timeout: the read gives up waiting but the call stays
+# in flight; its values are dispatched when it answers. The fast query on
+# another object keeps its schedule.
 case_timeout() {
 	json reply.json "$system_json"
 	start_ubusd
@@ -402,8 +405,47 @@ $basic_queries
 	sleep 6
 	n=$(csv_lines test gauge-free)
 	[ "$n" -ge 4 ] || fail "fast query delayed: $n values in 6 s"
-	[ "$(csv_lines slow uptime)" = 0 ] || fail "slow query dispatched despite timeout"
-	[ "$(log_count warning 'slow')" = 1 ] || fail "expected 1 timeout warning, got $(log_count warning 'slow')"
+	wait_for 10 '[ "$(csv_lines slow uptime)" -ge 2 ]' ||
+		fail "late replies not dispatched: $(csv_lines slow uptime)"
+	[ "$(log_count warning 'slow.*still waiting')" = 1 ] ||
+		fail "expected 1 'still waiting' warning, got $(log_count warning 'slow')"
+}
+
+# The user's case: replies take far longer than the interval. The plugin
+# must not send a new call while one is in flight.
+case_slow_no_hammer() {
+	json reply.json "$system_json"
+	start_ubusd
+	start_object test test "$dir/reply.json"
+	start_object slowobj slowobj "$dir/reply.json"
+	write_conf "  Timeout 300
+$basic_queries
+  <Query \"slow\">
+    Object \"slowobj\"
+    Method \"slow\"
+    Args \"{\\\"ms\\\": 3000}\"
+    <Value>
+      Path \"uptime\"
+      Type \"uptime\"
+    </Value>
+  </Query>"
+	# Count the calls sent to ubusd ("<-"), not the ones the object got
+	# round to: it answers one at a time, so a backlog would hide there.
+	start monitor "$host/bin/ubus" -s "$dir/ubus.sock" monitor
+	start_collectd
+	# A cycle is the 3 s reply plus up to one interval until the next read
+	# picks it up and sends the next call: about 4 s, so 3 to 5 calls in
+	# 16 s. Without the limit it was one call per second.
+	sleep 16
+	stop monitor
+	calls=$(grep -c '^<-.*"method":"slow"' "$dir/monitor.out")
+	[ "$calls" -ge 3 ] && [ "$calls" -le 5 ] ||
+		fail "$calls calls sent in 16 s to a method taking 3 s (one per reply expected, not one per second)"
+	[ "$(csv_lines slow uptime)" -ge 3 ] || fail "late replies not dispatched: $(csv_lines slow uptime)"
+	n=$(csv_lines test gauge-free)
+	[ "$n" -ge 13 ] || fail "fast query delayed: $n values in 16 s"
+	[ "$(grep -c '\[error\]' "$dir/collectd.log")" = 0 ] || fail "errors logged"
+	alive
 }
 
 # bad CONF_BODY PATTERN: collectd -T must log an ERROR matching PATTERN.
@@ -490,7 +532,7 @@ $q
   </Query>" 'Colour'
 }
 
-all="basic args brackets object_missing object_restart ubusd_restart ubusd_late timeout reply_changes object_flapping ubusd_killed_mid_call ubusd_frozen bad_config"
+all="basic args brackets object_missing object_restart ubusd_restart ubusd_late timeout slow_no_hammer reply_changes object_flapping ubusd_killed_mid_call ubusd_frozen bad_config"
 [ ! -x "$tree/collectd" ] || [ ! -f "$tree/.libs/ubus.so" ] && {
 	echo "integration: CANNOT TEST: build with tools/host-collectd.sh first"
 	exit 1

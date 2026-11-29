@@ -8,7 +8,8 @@
  *   get   replies with the JSON object in REPLY_JSON (read on every call);
  *         a numeric argument "n" is echoed back as field "echo".
  *   slow  sleeps for argument "ms" milliseconds (default 1000), then replies
- *         like get.
+ *         like get; the object answers nothing else meanwhile.
+ * Every call is logged to stdout as "call METHOD", so tests can count them.
  */
 #include <libubox/blobmsg_json.h>
 #include <libubox/uloop.h>
@@ -46,7 +47,8 @@ static int method_get(struct ubus_context *ctx, struct ubus_object *obj,
   struct blob_attr *tb[ARG_MAX];
 
   (void)obj;
-  (void)method;
+  printf("call %s\n", method);
+  fflush(stdout);
   blobmsg_parse(arg_policy, ARG_MAX, tb, blob_data(msg), blob_len(msg));
   return send_reply(ctx, req, tb[ARG_N]);
 }
@@ -58,7 +60,8 @@ static int method_slow(struct ubus_context *ctx, struct ubus_object *obj,
   long ms = 1000;
 
   (void)obj;
-  (void)method;
+  printf("call %s\n", method);
+  fflush(stdout);
   blobmsg_parse(arg_policy, ARG_MAX, tb, blob_data(msg), blob_len(msg));
   if (tb[ARG_MS] != NULL)
     ms = (long)blobmsg_get_u32(tb[ARG_MS]);

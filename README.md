@@ -166,11 +166,16 @@ Ready-made configurations, as UCI (`.uci`) and as `collectd.conf` blocks
   fields that are missing or not numbers are skipped; nothing is logged per
   interval. Tested with wrong types, empty, 300-level deep and 500-entry
   wide replies.
-- **Slow method:** each call waits at most `Timeout`; then the query skips
-  that interval.
-- **ubusd alive but not answering:** calls time out after `Timeout` (one
-  warning, one recovery line). The plugin looks each object up once and
-  keeps its id, so it sends one message per query and interval.
+- **Slow method or ubusd not answering:** a query never has more than one
+  call in flight. A read waits up to `Timeout`; if the reply has not come,
+  the call stays open and the following reads send nothing until it
+  answers. Its values are dispatched when it does, as the newest values.
+  So a method that takes 10 s with a 1 s interval gets one call per reply,
+  not ten. One warning (`still waiting for the reply …`), one recovery line
+  when a call answers within `Timeout` again. A call with no reply for 60 s
+  is given up and a new one sent.
+- **Few messages:** the plugin looks each object up once and keeps its id,
+  so it sends one message per query and interval at most.
 - **Invalid query** (unknown type, bad path, bad `args`, missing field,
   `Timeout` not shorter than the interval): an error names the query and the
   problem; that query is ignored and the others run.

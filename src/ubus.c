@@ -37,6 +37,8 @@
 #include <libubox/blobmsg_json.h>
 #include <libubus.h>
 
+#include <poll.h>
+
 /* One configured <Value>: where to find a number in the reply and how to
  * name and type it. */
 typedef struct {
@@ -61,7 +63,20 @@ typedef struct {
   c_complain_t complaint; /* logs a failed call once, and its recovery */
   uint32_t object_id;     /* from the last lookup ... */
   uint64_t object_conn;   /* ... on connection ubus_conn; 0: none */
+  /* The call in flight. A query never has more than one: while it waits
+   * for its reply, reads send nothing (see query_call()). */
+  struct ubus_request req;
+  bool in_flight;
+  cdtime_t sent;   /* when the call in flight was sent */
+  int last_status; /* of the last call that completed */
 } ubus_query_t;
+
+/* A call still in flight after this long is given up (its reply was lost)
+ * and the next read sends a new one. */
+#define IN_FLIGHT_MAX TIME_T_TO_CDTIME_T(60)
+
+/* query_call() result: the call is still in flight; nothing was sent. */
+#define QUERY_IN_FLIGHT (-1)
 
 static char *conf_socket; /* NULL: the libubus default */
 static int conf_timeout_ms = 2000;
@@ -620,63 +635,151 @@ static int query_lookup(ubus_query_t *q) {
   return status;
 }
 
-static int query_invoke(ubus_query_t *q) {
-  struct blob_buf *args = &q->args;
-  return ubus_invoke(ubus_ctx, q->object_id, q->method, args->head, query_reply,
-                     q, conf_timeout_ms);
+/* libubus completion callback of a query's call: the reply's data, if any,
+ * was already dispatched by query_reply(). */
+static void query_complete(struct ubus_request *req, int status) {
+  ubus_query_t *q = req->priv;
+  q->in_flight = false;
+  q->last_status = status;
 }
 
-/* Calls q's method once. Must hold ubus_lock. Returns 0 or UBUS_STATUS_*,
- * UBUS_STATUS_CONNECTION_FAILED whenever the connection is gone.
+/* Drops q's call in flight, so its request is off libubus's list before the
+ * request is reused, the connection is renewed or the context is freed. A
+ * reply that still comes is ignored. Must hold ubus_lock. */
+static void query_drop(ubus_query_t *q) {
+  if (q->in_flight && ubus_ctx != NULL)
+    ubus_abort_request(ubus_ctx, &q->req);
+  q->in_flight = false;
+}
+
+static void queries_drop_all(void) {
+  for (size_t i = 0; i < queries_num; i++)
+    query_drop(queries[i]);
+}
+
+/* Handles what ubusd has sent, waiting up to timeout_ms for something to
+ * arrive: replies to calls in flight, of any query, are dispatched here.
+ * On a closed socket libubus completes every call in flight. Must hold
+ * ubus_lock. */
+static void ubus_receive(int timeout_ms) {
+  struct uloop_fd *sock = &ubus_ctx->sock;
+  struct pollfd pfd = {.fd = sock->fd, .events = POLLIN};
+
+  if (poll(&pfd, 1, timeout_ms) > 0)
+    ubus_handle_event(ubus_ctx);
+}
+
+/* Sends q's call without waiting for the reply. Must hold ubus_lock. */
+static int query_send(ubus_query_t *q) {
+  struct blob_buf *args = &q->args;
+  struct ubus_request *req = &q->req;
+  int status =
+      ubus_invoke_async(ubus_ctx, q->object_id, q->method, args->head, req);
+  if (status != 0)
+    return status;
+  req->data_cb = query_reply;
+  req->complete_cb = query_complete;
+  req->priv = q;
+  q->in_flight = true;
+  q->sent = cdtime();
+  ubus_complete_request_async(ubus_ctx, req);
+  return 0;
+}
+
+/* Waits up to conf_timeout_ms for q's call to complete. Returns its status,
+ * or QUERY_IN_FLIGHT if it has not answered yet. Must hold ubus_lock. */
+static int query_wait(ubus_query_t *q) {
+  cdtime_t end = cdtime() + MS_TO_CDTIME_T((uint64_t)conf_timeout_ms);
+
+  while (q->in_flight && !connection_lost()) {
+    cdtime_t now = cdtime();
+    if (now >= end)
+      break;
+    ubus_receive((int)CDTIME_T_TO_MS(end - now) + 1);
+  }
+  return q->in_flight ? QUERY_IN_FLIGHT : q->last_status;
+}
+
+/* Reads once for q. Must hold ubus_lock. Returns 0, UBUS_STATUS_* (with
+ * UBUS_STATUS_CONNECTION_FAILED whenever the connection is gone), or
+ * QUERY_IN_FLIGHT when a call is still waiting for its reply.
+ *
+ * At most one call per query is in flight. A read first handles replies
+ * that arrived since the last read (dispatching their values now, as the
+ * newest), then sends nothing while q's call is still in flight; otherwise
+ * it sends the next call and waits up to Timeout. A call that does not
+ * answer in time stays in flight, so a service slower than the interval
+ * gets one call per reply rather than one per interval.
  *
  * The object id is looked up once and kept: ubus_lookup_id() has no
- * timeout, so a ubusd that is alive but not answering would block the read
- * in a lookup, while ubus_invoke() gives up after Timeout. The id is looked
- * up again when the object is gone (it may have restarted under a new id)
- * and after a reconnect. */
+ * timeout. It is looked up again when the object is gone (it may have
+ * restarted under a new id) and after a reconnect. */
 static int query_call(ubus_query_t *q) {
-  int status = 0;
-  bool looked_up = false;
-
   if (ubus_ctx == NULL) {
     ubus_ctx = ubus_connect(conf_socket);
     if (ubus_ctx == NULL)
       return UBUS_STATUS_CONNECTION_FAILED;
     ubus_conn++;
   }
-  if (q->object_conn != ubus_conn) {
-    status = query_lookup(q);
-    looked_up = true;
+
+  ubus_receive(0);
+  if (connection_lost())
+    return UBUS_STATUS_CONNECTION_FAILED;
+  if (q->in_flight) {
+    if (cdtime() - q->sent < IN_FLIGHT_MAX)
+      return QUERY_IN_FLIGHT;
+    query_drop(q);
   }
-  if (status == 0)
-    status = query_invoke(q);
-  if (status == UBUS_STATUS_NOT_FOUND && !looked_up && !connection_lost()) {
-    q->object_conn = 0;
-    status = query_lookup(q);
+
+  bool looked_up = false;
+  int status = 0;
+  for (int attempt = 0; attempt < 2; attempt++) {
+    if (q->object_conn != ubus_conn) {
+      status = query_lookup(q);
+      looked_up = true;
+    }
     if (status == 0)
-      status = query_invoke(q);
+      status = query_send(q);
+    if (status == 0)
+      status = query_wait(q);
+    /* A cached id of an object that restarted: look it up and call again. */
+    if (status != UBUS_STATUS_NOT_FOUND || looked_up || connection_lost())
+      break;
+    q->object_conn = 0;
   }
   return connection_lost() ? UBUS_STATUS_CONNECTION_FAILED : status;
 }
 
 static int ubus_plugin_read(user_data_t *ud) {
   ubus_query_t *q = ud->data;
+  cdtime_t waited = 0;
   int status;
 
   pthread_mutex_lock(&ubus_lock);
   status = query_call(q);
   /* ubusd restarted or went away: libubus does not reconnect by itself
-   * outside uloop. Reconnect once and retry once per interval. */
-  if (status == UBUS_STATUS_CONNECTION_FAILED && ubus_ctx != NULL &&
-      ubus_reconnect(ubus_ctx, conf_socket) == 0) {
-    ubus_conn++;
-    status = query_call(q);
+   * outside uloop. Drop the calls in flight, reconnect once and retry once
+   * per interval. */
+  if (status == UBUS_STATUS_CONNECTION_FAILED && ubus_ctx != NULL) {
+    queries_drop_all();
+    if (ubus_reconnect(ubus_ctx, conf_socket) == 0) {
+      ubus_conn++;
+      status = query_call(q);
+    }
   }
+  if (status == QUERY_IN_FLIGHT)
+    waited = cdtime() - q->sent;
   pthread_mutex_unlock(&ubus_lock);
 
   if (status == 0)
     c_release(LOG_INFO, &q->complaint, "ubus plugin: query \"%s\" recovered",
               q->name);
+  else if (status == QUERY_IN_FLIGHT)
+    c_complain_once(LOG_WARNING, &q->complaint,
+                    "ubus plugin: query \"%s\": still waiting for the reply "
+                    "to the call of %s %s made %.1f s ago; not calling again "
+                    "until it answers",
+                    q->name, q->object, q->method, CDTIME_T_TO_DOUBLE(waited));
   else
     c_complain_once(LOG_WARNING, &q->complaint,
                     "ubus plugin: query \"%s\": calling %s %s failed: %s",
@@ -725,6 +828,7 @@ static int ubus_plugin_init(void) {
 
 static int ubus_plugin_shutdown(void) {
   pthread_mutex_lock(&ubus_lock);
+  queries_drop_all();
   if (ubus_ctx != NULL)
     ubus_free(ubus_ctx);
   ubus_ctx = NULL;
