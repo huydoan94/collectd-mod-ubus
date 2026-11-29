@@ -43,7 +43,7 @@ public workshop. Design: `docs/superpowers/specs/2026-11-27-collectd-mod-ubus-de
   VM named in `HANDOFF.md` may be used, and only after recording its state.
 - **Versions.** Never bump `PKG_RELEASE` or any version unless asked.
 - **Style.** C follows collectd's `.clang-format` (platform style wins);
-  `src/ubus.c` also compiles clean with the strict warnings in
-  `docs/agents/build-and-test.md`. Run `make check` before every commit and
-  read its output.
+  `src/ubus.c` and `src/utils/ubus_path/` also compile clean with the
+  strict warnings in `docs/agents/build-and-test.md`. Run `make check`
+  before every commit and read its output.
 - **Licence.** MIT, SPDX header in every source file.

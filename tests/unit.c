@@ -7,44 +7,6 @@
 
 int unit_failures;
 
-static void path_simple(void) {
-  ubus_value_t v = {0};
-  EXPECT(path_parse(&v, "memory.free") == 0);
-  EXPECT(v.segments_num == 2);
-  EXPECT(v.wildcard == -1);
-  EXPECT(v.segments_num == 2 && strcmp(v.segments[0], "memory") == 0 &&
-         strcmp(v.segments[1], "free") == 0);
-  value_free(&v);
-}
-
-static void path_wildcard(void) {
-  ubus_value_t v = {0};
-  EXPECT(path_parse(&v, "*.load") == 0);
-  EXPECT(v.wildcard == 0);
-  EXPECT(v.segments_num == 2);
-  value_free(&v);
-}
-
-static void path_index(void) {
-  ubus_value_t v = {0};
-  EXPECT(path_parse(&v, "clients.0.signal") == 0);
-  EXPECT(v.segments_num == 3);
-  EXPECT(v.wildcard == -1);
-  value_free(&v);
-}
-
-static void path_rejects(void) {
-  const char *bad[] = {"", "a..b", ".a", "a.", "*.x.*"};
-  for (size_t i = 0; i < STATIC_ARRAY_SIZE(bad); i++) {
-    ubus_value_t v = {0};
-    int status = path_parse(&v, bad[i]);
-    if (status != -1)
-      fprintf(stderr, "path_rejects: accepted \"%s\"\n", bad[i]);
-    EXPECT(status == -1);
-    value_free(&v);
-  }
-}
-
 /* Collects reply_walk callbacks for assertions. */
 typedef struct {
   int num;
@@ -71,7 +33,7 @@ static walk_record_t walk(struct blob_buf *b, const char *path) {
   ubus_query_t q = {.name = "test"};
   ubus_value_t v = {0};
   walk_record_t r = {0};
-  if (path_parse(&v, path) == 0)
+  if (path_parse(&v, path, NULL, 0) == 0)
     reply_walk(&q, &v, b->head, walk_record, &r);
   value_free(&v);
   return r;
@@ -233,7 +195,7 @@ static void identity(const char *query, const char *path, const char *type,
                      const char *key, value_list_t *vl) {
   ubus_query_t q = {.name = (char *)query};
   ubus_value_t v = {0};
-  EXPECT(path_parse(&v, path) == 0);
+  EXPECT(path_parse(&v, path, NULL, 0) == 0);
   v.type = (char *)type;
   v.type_instance = (char *)type_instance;
   v.plugin_instance = (char *)plugin_instance;
@@ -261,6 +223,18 @@ static void identity_defaults(void) {
   identity("system", "*.load", "percent", "busy", "radio", "phy0", &vl);
   EXPECT(strcmp(vl.plugin_instance, "radio-phy0") == 0);
   EXPECT(strcmp(vl.type_instance, "busy") == 0);
+
+  /* Bracket steps name values like dot steps; an index by its digits. */
+  identity("ap1", "[\"hostapd.phy1-ap0\"][*].signal", "signal_power", NULL,
+           NULL, "aa:bb", &vl);
+  EXPECT(strcmp(vl.plugin_instance, "ap1-aa_bb") == 0);
+  EXPECT(strcmp(vl.type_instance, "signal") == 0);
+
+  identity("ap1", "@[\"hostapd.phy1-ap0\"]", "gauge", NULL, NULL, NULL, &vl);
+  EXPECT(strcmp(vl.type_instance, "hostapd.phy1-ap0") == 0);
+
+  identity("q", "load[2]", "gauge", NULL, NULL, NULL, &vl);
+  EXPECT(strcmp(vl.type_instance, "2") == 0);
 }
 
 static void sanitize_long_and_odd_keys(void) {
@@ -309,7 +283,7 @@ static void add_value(ubus_query_t *q, const char *path, const char *type,
                       const char *type_instance) {
   ubus_value_t *v = &q->values[q->values_num++];
   memset(v, 0, sizeof(*v));
-  EXPECT(path_parse(v, path) == 0);
+  EXPECT(path_parse(v, path, NULL, 0) == 0);
   v->path = (char *)path;
   v->type = (char *)type;
   v->type_instance = (char *)type_instance;
@@ -410,11 +384,66 @@ static void dispatch_counter_skips_negative(void) {
   blob_buf_free(&b);
 }
 
+/* usteer-style reply: {"hostapd.phy1-ap0": {"aa:bb": {"signal": -67},
+ * "cc:dd": {"signal": -75}}, "0": {"signal": 1}} */
+static void build_dotted(struct blob_buf *b) {
+  blob_buf_init(b, 0);
+  void *ap = blobmsg_open_table(b, "hostapd.phy1-ap0");
+  void *t = blobmsg_open_table(b, "aa:bb");
+  blobmsg_add_u32(b, "signal", (uint32_t)-67);
+  blobmsg_close_table(b, t);
+  t = blobmsg_open_table(b, "cc:dd");
+  blobmsg_add_u32(b, "signal", (uint32_t)-75);
+  blobmsg_close_table(b, t);
+  blobmsg_close_table(b, ap);
+  t = blobmsg_open_table(b, "0");
+  blobmsg_add_u32(b, "signal", 1);
+  blobmsg_close_table(b, t);
+}
+
+static void walk_dotted_keys(void) {
+  struct blob_buf b = {0};
+  build_dotted(&b);
+  walk_record_t r = walk(&b, "[\"hostapd.phy1-ap0\"].*.signal");
+  EXPECT(r.num == 2);
+  EXPECT(r.num == 2 && strcmp(r.keys[0], "aa:bb") == 0 && r.ints[0] == -67);
+  EXPECT(r.num == 2 && strcmp(r.keys[1], "cc:dd") == 0 && r.ints[1] == -75);
+  r = walk(&b, "@[\"hostapd.phy1-ap0\"][*].signal");
+  EXPECT(r.num == 2);
+  r = walk(&b, "@['hostapd.phy1-ap0']['cc:dd'].signal");
+  EXPECT(r.num == 1 && r.ints[0] == -75 && r.keys[0][0] == '\0');
+  /* The dot form still splits at every dot. */
+  r = walk(&b, "hostapd.phy1-ap0.*.signal");
+  EXPECT(r.num == 0);
+  blob_buf_free(&b);
+}
+
+static void walk_index_kinds(void) {
+  struct blob_buf b = {0};
+  build_clients(&b);
+  walk_record_t r = walk(&b, "clients[1].signal");
+  EXPECT(r.num == 1 && r.ints[0] == -70);
+  r = walk(&b, "clients[\"1\"].signal");
+  EXPECT(r.num == 1 && r.ints[0] == -70);
+  r = walk(&b, "clients[*].signal");
+  EXPECT(r.num == 2 && strcmp(r.keys[1], "1") == 0);
+  blob_buf_free(&b);
+
+  /* [N] never matches a table key; a key "0" does. */
+  build_dotted(&b);
+  r = walk(&b, "[0].signal");
+  EXPECT(r.num == 0);
+  r = walk(&b, "0.signal");
+  EXPECT(r.num == 1 && r.ints[0] == 1);
+  r = walk(&b, "[\"0\"].signal");
+  EXPECT(r.num == 1 && r.ints[0] == 1);
+  blob_buf_free(&b);
+}
+
 int main(void) {
-  path_simple();
-  path_wildcard();
-  path_index();
-  path_rejects();
+  path_syntax_tests();
+  walk_dotted_keys();
+  walk_index_kinds();
   walk_table_leaf();
   walk_array_index();
   walk_wildcard_table();

@@ -30,6 +30,7 @@
 
 #include "plugin.h"
 #include "utils/common/common.h"
+#include "utils/ubus_path/ubus_path.h"
 #include "utils_complain.h"
 
 #include <libubox/blobmsg.h>
@@ -39,10 +40,8 @@
 /* One configured <Value>: where to find a number in the reply and how to
  * name and type it. */
 typedef struct {
-  char *path;      /* as configured */
-  char **segments; /* path split on '.' */
-  size_t segments_num;
-  int wildcard;          /* index of the "*" segment, -1 if none */
+  char *path;            /* as configured */
+  ubus_path_t steps;     /* path parsed by ubus_path_parse() */
   char *type;            /* collectd type, single data source */
   char *type_instance;   /* NULL: default rule */
   char *plugin_instance; /* NULL: the query name */
@@ -78,53 +77,26 @@ static struct ubus_context *ubus_ctx;
 static pthread_mutex_t ubus_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void value_free(ubus_value_t *v) {
-  if (v->segments != NULL)
-    for (size_t i = 0; i < v->segments_num; i++)
-      sfree(v->segments[i]);
-  sfree(v->segments);
+  ubus_path_free(&v->steps);
   sfree(v->path);
   sfree(v->type);
   sfree(v->type_instance);
   sfree(v->plugin_instance);
-  v->segments_num = 0;
 }
 
-/* Splits a dot-separated key path into v->segments. Empty segments and more
- * than one "*" segment are invalid. Returns 0 or -1. */
-static int path_parse(ubus_value_t *v, const char *path) {
-  size_t num = 1;
-  const char *start = path;
+/* Parses str into v->steps; on failure err says why. Returns 0 or -1. */
+static int path_parse(ubus_value_t *v, const char *str, char *err,
+                      size_t err_size) {
+  return ubus_path_parse(&v->steps, str, err, err_size);
+}
 
-  v->wildcard = -1;
-  for (const char *c = path; *c != '\0'; c++)
-    if (*c == '.')
-      num++;
-
-  v->segments = calloc(num, sizeof(*v->segments));
-  if (v->segments == NULL)
-    return -1;
-  v->segments_num = num;
-
-  for (size_t i = 0; i < num; i++) {
-    size_t len = strcspn(start, ".");
-
-    if (len == 0)
-      return -1;
-    v->segments[i] = strndup(start, len);
-    if (v->segments[i] == NULL)
-      return -1;
-    if (strcmp(v->segments[i], "*") == 0) {
-      if (v->wildcard >= 0)
-        return -1;
-      v->wildcard = (int)i;
-    }
-    start += len + 1;
-  }
-  return 0;
+static bool value_has_wildcard(const ubus_value_t *v) {
+  const ubus_path_t *path = &v->steps;
+  return path->wildcard >= 0;
 }
 
 /* Called once per numeric leaf a value's path matches; key is the table key
- * or array index the "*" segment matched, NULL without a wildcard. */
+ * or array index the "*" step matched, NULL without a wildcard. */
 typedef void (*walk_cb)(const ubus_query_t *q, const ubus_value_t *v,
                         const char *key, struct blob_attr *leaf, void *ctx);
 
@@ -146,38 +118,46 @@ static bool attr_is_container(const struct blob_attr *attr) {
          blobmsg_type(attr) == BLOBMSG_TYPE_ARRAY;
 }
 
-/* Parses an array index segment: decimal digits only. Returns -1 if it is
+/* Parses a key as an array index: decimal digits only. Returns -1 if it is
  * not one. */
-static long index_parse(const char *segment) {
+static long index_parse(const char *key) {
   char *end;
   long index;
 
-  if (!isdigit((unsigned char)segment[0]))
+  if (!isdigit((unsigned char)key[0]))
     return -1;
   errno = 0;
-  index = strtol(segment, &end, 10);
+  index = strtol(key, &end, 10);
   if (errno != 0 || *end != '\0')
     return -1;
   return index;
 }
 
-/* Matches v->segments[depth] against the children in data/len of a
- * container of blobmsg type container (BLOBMSG_TYPE_TABLE or _ARRAY). */
+/* Matches step depth of v's path against the children in data/len of a
+ * container of blobmsg type container (BLOBMSG_TYPE_TABLE or _ARRAY). A key
+ * step matches a table key, or an array element when the key is all
+ * digits; an index step matches an array element only. */
 static void walk_level(const ubus_query_t *q, const ubus_value_t *v, void *data,
                        size_t len, int container, size_t depth, const char *key,
                        walk_cb cb, void *ctx) {
-  const char *segment = v->segments[depth];
+  const ubus_path_t *path = &v->steps;
+  const ubus_path_step_t *step = &path->steps[depth];
   bool is_array = container == BLOBMSG_TYPE_ARRAY;
-  bool last = depth + 1 == v->segments_num;
-  bool wildcard = (int)depth == v->wildcard;
-  long wanted = is_array && !wildcard ? index_parse(segment) : -1;
+  bool last = depth + 1 == path->steps_num;
+  bool wildcard = step->kind == UBUS_PATH_ANY;
+  long wanted = -1;
   bool named = !is_array;
   struct blob_attr *child;
   size_t rem = len;
   long index = 0;
   char index_key[24];
 
+  if (is_array && !wildcard)
+    wanted =
+        step->kind == UBUS_PATH_INDEX ? step->index : index_parse(step->key);
   if (is_array && !wildcard && wanted < 0)
+    return;
+  if (!is_array && step->kind == UBUS_PATH_INDEX)
     return;
 
   __blob_for_each_attr(child, data, rem) {
@@ -194,7 +174,7 @@ static void walk_level(const ubus_query_t *q, const ubus_value_t *v, void *data,
     index++;
 
     if (!wildcard &&
-        (is_array ? index - 1 != wanted : strcmp(child_key, segment) != 0))
+        (is_array ? index - 1 != wanted : strcmp(child_key, step->key) != 0))
       continue;
 
     const char *match = wildcard ? child_key : key;
@@ -218,7 +198,9 @@ static void walk_level(const ubus_query_t *q, const ubus_value_t *v, void *data,
  * of named attributes). */
 static void reply_walk(const ubus_query_t *q, const ubus_value_t *v,
                        struct blob_attr *msg, walk_cb cb, void *ctx) {
-  if (msg == NULL || v->segments_num == 0)
+  const ubus_path_t *path = &v->steps;
+
+  if (msg == NULL || path->steps_num == 0)
     return;
   walk_level(q, v, blob_data(msg), blob_len(msg), BLOBMSG_TYPE_TABLE, 0, NULL,
              cb, ctx);
@@ -292,13 +274,17 @@ static void value_identity(const ubus_query_t *q, const ubus_value_t *v,
   sstrncpy(vl->type, v->type, sizeof(vl->type));
 
   if (type_instance == NULL) {
-    /* Default: the last literal segment, unless it only repeats the type. */
+    /* Default: the last step other than "*", unless it only repeats the
+     * type. */
+    const ubus_path_t *path = &v->steps;
+
     type_instance = "";
-    for (size_t i = v->segments_num; i > 0; i--) {
-      if ((int)(i - 1) == v->wildcard)
+    for (size_t i = path->steps_num; i > 0; i--) {
+      const ubus_path_step_t *step = &path->steps[i - 1];
+      if (step->kind == UBUS_PATH_ANY)
         continue;
-      if (strcmp(v->segments[i - 1], v->type) != 0)
-        type_instance = v->segments[i - 1];
+      if (strcmp(step->key, v->type) != 0)
+        type_instance = step->key;
       break;
     }
   }
@@ -325,12 +311,12 @@ static int query_check_duplicates(const ubus_query_t *q) {
     value_list_t a = VALUE_LIST_INIT;
     const ubus_value_t *va = &q->values[i];
 
-    value_identity(q, va, va->wildcard >= 0 ? "" : NULL, &a);
+    value_identity(q, va, value_has_wildcard(va) ? "" : NULL, &a);
     for (size_t j = i + 1; j < q->values_num; j++) {
       value_list_t b = VALUE_LIST_INIT;
       const ubus_value_t *vb = &q->values[j];
 
-      value_identity(q, vb, vb->wildcard >= 0 ? "" : NULL, &b);
+      value_identity(q, vb, value_has_wildcard(vb) ? "" : NULL, &b);
       if (strcmp(a.plugin_instance, b.plugin_instance) == 0 &&
           strcmp(a.type, b.type) == 0 &&
           strcmp(a.type_instance, b.type_instance) == 0) {
@@ -384,7 +370,8 @@ static void query_free(ubus_query_t *q) {
 
 /* Parses a <Value> block into a new value of q. Returns 0 or -1. */
 static int value_config(ubus_query_t *q, oconfig_item_t *ci) {
-  ubus_value_t v = {.wildcard = -1};
+  ubus_value_t v = {.steps = {.wildcard = -1}};
+  char err[128];
   int status = 0;
 
   for (int i = 0; i < ci->children_num && status == 0; i++) {
@@ -414,10 +401,9 @@ static int value_config(ubus_query_t *q, oconfig_item_t *ci) {
           v.path);
     status = -1;
   }
-  if (status == 0 && path_parse(&v, v.path) != 0) {
-    ERROR("ubus plugin: query \"%s\": invalid Path \"%s\": keys are separated "
-          "by single dots and at most one may be \"*\"",
-          q->name, v.path);
+  if (status == 0 && path_parse(&v, v.path, err, sizeof(err)) != 0) {
+    ERROR("ubus plugin: query \"%s\": invalid Path \"%s\": %s", q->name, v.path,
+          err);
     status = -1;
   }
 

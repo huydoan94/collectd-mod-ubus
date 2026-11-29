@@ -1,7 +1,7 @@
 #!/bin/sh
 # host-collectd.sh: builds collectd with the ubus plugin for the host.
 # The tree is collectd 5.12.0 plus OpenWrt's patches (as the package applies
-# them), collectd/build-glue.patch and src/ubus.c; autotools come from the
+# them), collectd/build-glue.patch and the plugin sources; autotools come from the
 # OpenWrt SDK in OPENWRT_SDK (default: ../openwrt-sdk/x86-sdk-snapshot next to
 # this repository), used in place. Later runs only rebuild ubus.la, unless the glue or
 # the OpenWrt patches changed. Full output: build/host-collectd.log.
@@ -61,7 +61,6 @@ if [ "$(cat "$tree/.glue-stamp" 2>/dev/null)" != "$stamp" ]; then
 	done
 	rm -f "$build/owrt.patch"
 	run patch -d "$tree" -p1 -s --no-backup-if-mismatch -i "$repo/collectd/build-glue.patch"
-	cp "$repo/src/ubus.c" "$tree/src/ubus.c"
 	echo "host-collectd: autoreconf and configure"
 	(cd "$tree" && run autoreconf -v -f -i -B "$sdk_host/share/aclocal")
 	(cd "$tree" && run ./configure --disable-all-plugins --enable-ubus --enable-csv \
@@ -75,7 +74,11 @@ if [ "$(cat "$tree/.glue-stamp" 2>/dev/null)" != "$stamp" ]; then
 	echo "$stamp" >"$tree/.glue-stamp"
 fi
 
-cmp -s "$repo/src/ubus.c" "$tree/src/ubus.c" || cp "$repo/src/ubus.c" "$tree/src/ubus.c"
+# The plugin's sources; copied only when changed so make rebuilds only them.
+for f in src/ubus.c src/utils/ubus_path/ubus_path.c src/utils/ubus_path/ubus_path.h; do
+	mkdir -p "$tree/$(dirname "$f")"
+	cmp -s "$repo/$f" "$tree/$f" || cp "$repo/$f" "$tree/$f"
+done
 echo "host-collectd: make"
 run make -C "$tree" -j"$(nproc)" collectd ubus.la csv.la logfile.la
 echo "host-collectd: done ($tree)"

@@ -179,6 +179,31 @@ case_args() {
 		fail "echo is '$(csv_last args gauge-echo)'"
 }
 
+# usteer keys its clients by hostapd object name, which contains a dot.
+case_brackets() {
+	json reply.json '{"hostapd.phy1-ap0": {"aa:bb:cc:dd:ee:01": {"signal": -67, "roam-state-machine": {"kick-count": 2}}}}'
+	start_ubusd
+	start_object test usteer "$dir/reply.json"
+	write_conf '  <Query "usteer">
+    Object "usteer"
+    Method "get"
+    <Value>
+      Path "[\"hostapd.phy1-ap0\"].*.signal"
+      Type "signal_power"
+    </Value>
+    <Value>
+      Path "@[\"hostapd.phy1-ap0\"][*][\"roam-state-machine\"]['"'"'kick-count'"'"']"
+      Type "gauge"
+    </Value>
+  </Query>'
+	start_collectd
+	c=usteer-aa_bb_cc_dd_ee_01
+	wait_for 10 '[ "$(csv_last $c signal_power-signal)" = "-67.000000" ]' ||
+		fail "signal is '$(csv_last $c signal_power-signal)'"
+	wait_for 10 '[ "$(csv_last $c gauge-kick-count)" = "2.000000" ]' ||
+		fail "kick-count is '$(csv_last $c gauge-kick-count)'"
+}
+
 case_object_missing() {
 	json reply.json "$system_json"
 	start_ubusd
@@ -323,6 +348,12 @@ $q
       Type \"gauge\"
     </Value>
   </Query>" 'a\.\.b'
+	bad "$q
+    <Value>
+      Path \"[\\\"a\"
+      Type \"gauge\"
+    </Value>
+  </Query>" 'unterminated string at offset 1'
 	bad '  <Query "q">
     Method "get"
     <Value>
@@ -351,7 +382,7 @@ $q
   </Query>" 'Colour'
 }
 
-all="basic args object_missing object_restart ubusd_restart ubusd_late timeout bad_config"
+all="basic args brackets object_missing object_restart ubusd_restart ubusd_late timeout bad_config"
 [ ! -x "$tree/collectd" ] || [ ! -f "$tree/.libs/ubus.so" ] && {
 	echo "integration: CANNOT TEST: build with tools/host-collectd.sh first"
 	exit 1

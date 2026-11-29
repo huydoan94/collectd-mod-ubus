@@ -8,8 +8,14 @@ maintainer's.
   snapshot SDK build with no warnings in `ubus.c`, quilt refresh a no-op;
   one end-to-end run on an x86/64 snapshot VM (UCI config generation,
   values, Args, wildcard, recovery after a ubusd restart).
-- Not verified: other targets (arm, mips), real Wi-Fi/usteer, CPU and
-  memory cost.
+- Bracket paths (jsonfilter subset, 2026-11-29): host unit and integration
+  tests; x86/64 SDK build, quilt refresh a no-op; on the x86/64 VM, UCI
+  queries with bracket paths read an emulated usteer `connected_clients`
+  that returns a reply captured on a real router.
+- Real hardware: an aarch64 filogic 25.12 router collects
+  `network.device status` with a `*` path, sent to a metrics store.
+- Not verified: other targets (mips), real usteer with bracket paths, CPU
+  and memory cost.
 - Known limit: `ubus_lookup_id()` and connecting have no timeout in libubus.
 - Deferred minors: queries share one lock, so slow queries can make others
   wait several timeouts; a change of failure kind is not logged again until

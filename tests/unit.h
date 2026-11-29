@@ -30,4 +30,7 @@ extern int stub_dispatches_num;
 extern int stub_log_counts[8]; /* by LOG_ level */
 void stub_reset(void);
 
+/* tests/unit_path.c */
+void path_syntax_tests(void);
+
 #endif

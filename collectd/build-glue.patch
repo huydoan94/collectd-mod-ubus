@@ -1,12 +1,15 @@
 --- a/Makefile.am
 +++ b/Makefile.am
-@@ -2157,6 +2157,13 @@ ubi_la_LDFLAGS = $(PLUGIN_LDFLAGS)
+@@ -2157,6 +2157,16 @@ ubi_la_LDFLAGS = $(PLUGIN_LDFLAGS)
  ubi_la_LIBADD = libignorelist.la
  endif
  
 +if BUILD_PLUGIN_UBUS
 +pkglib_LTLIBRARIES += ubus.la
-+ubus_la_SOURCES = src/ubus.c
++ubus_la_SOURCES = \
++	src/ubus.c \
++	src/utils/ubus_path/ubus_path.c \
++	src/utils/ubus_path/ubus_path.h
 +ubus_la_LDFLAGS = $(PLUGIN_LDFLAGS)
 +ubus_la_LIBADD = -lubus -lblobmsg_json -lubox
 +endif
@@ -115,7 +118,7 @@
  #	SocketGroup "collectd"
 --- a/src/collectd.conf.pod
 +++ b/src/collectd.conf.pod
-@@ -10043,6 +10043,105 @@ matched.
+@@ -10043,6 +10043,108 @@ matched.
  
  =back
  
@@ -187,11 +190,14 @@
 +
 +=item B<Path> I<Key.Key...>
 +
-+Dot-separated keys from the top of the reply to a number; array elements are
-+selected by index (C<clients.0.signal>). One key may be B<*>: it matches every
-+key of a table, or every element of an array, at that level, and the matched
-+key is appended to the plugin instance (C<radio-phy0>). Strings, tables and
-+missing fields are skipped. Required.
++Keys from the top of the reply to a number, separated by dots; array elements
++are selected by index (C<clients.0.signal>). A key that contains a dot or a
++C<[> is written in brackets and quotes, as with B<jsonfilter>:
++C<Path "[\"hostapd.phy1-ap0\"].*.signal">. B<jsonfilter>'s C<@.> prefix,
++C<[0]> and C<[*]> work too; its filters and unions do not. One key may be
++B<*>: it matches every key of a table, or every element of an array, at that
++level, and the matched key is appended to the plugin instance
++(C<radio-phy0>). Strings, tables and missing fields are skipped. Required.
 +
 +=item B<Type> I<Type>
 +

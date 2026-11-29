@@ -1,11 +1,15 @@
 # Architecture
 
-- `src/ubus.c` is the whole plugin. It is copied into collectd's source tree
-  (`src/ubus.c`) by `tools/gen-patch.sh`.
-- Pure parts (path parsing, reply walking, naming, number conversion) are
-  separate functions with no ubus or collectd side effects, so
-  `tests/unit.c` can `#include "../src/ubus.c"` and drive them with
-  synthetic blobmsg replies.
+- `src/ubus.c` is the plugin; `src/utils/ubus_path/ubus_path.c` and `.h`
+  parse `Path` strings (dot keys plus jsonfilter's `@`, `["…"]`, `[N]`,
+  `[*]`; design `docs/superpowers/specs/2026-11-29-bracket-paths-design.md`)
+  into steps, with no ubus or collectd dependency. Both keep these paths in
+  collectd's source tree, into which `tools/gen-patch.sh` copies them
+  (collectd's layout for plugin helpers, like `src/utils/ovs/`).
+- Pure parts (reply walking, naming, number conversion) are separate
+  functions with no ubus or collectd side effects, so `tests/unit.c` can
+  `#include "../src/ubus.c"` and drive them with synthetic blobmsg replies;
+  `tests/unit_path.c` covers the path syntax and its error messages.
 - Side effects: one shared `ubus_context` guarded by one mutex; one collectd
   read callback per `<Query>`; dispatch from inside the synchronous
   `ubus_invoke` reply callback.

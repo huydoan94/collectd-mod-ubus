@@ -57,6 +57,24 @@ ubus call system info
 - One key may be `*`: `radios.*.load` reads `load` of every entry of
   `radios`, and each entry becomes its own series (`radio-phy0`,
   `radio-phy1`, …).
+- A key that contains a dot (or a `[`) goes in brackets and quotes, as
+  with `jsonfilter`. usteer keys its clients by access point:
+
+  ```sh
+  ubus call usteer connected_clients
+  # { "hostapd.phy1-ap0": { "aa:bb:cc:dd:ee:01": { "signal": -67, ... } } }
+  ```
+
+  `["hostapd.phy1-ap0"].*.signal` reads every client's signal on that
+  access point; `hostapd.phy1-ap0.*.signal` would look for a key `hostapd`.
+
+A path that works with `jsonfilter -e` works here too, as long as it only
+selects keys, indexes and `*`: `@["hostapd.phy1-ap0"][*].signal`,
+`@.memory.free` and `clients[0].signal` are all accepted. jsonfilter's
+filters (`[@.x > 1]`) and unions (`[a,b]`) are not: such a path is an error,
+logged with what is wrong and where, and that query is ignored. Quoted keys
+take jsonfilter's escapes (`\"`, `\\`, `\n`, `\x41`, `\u00e9`, …) and up to
+127 bytes. In UCI a path cannot contain spaces.
 
 Only numbers are collected (booleans as 0 or 1). Strings, tables, missing
 fields and values that do not fit the type are skipped.
@@ -131,6 +149,7 @@ Ready-made configurations, as UCI (`.uci`) and as `collectd.conf` blocks
 | `network-interface` | how long `wan` has been up |
 | `network-device` | byte and packet rates of one device (uses `args`) |
 | `dnsmasq` | DNS query and cache rates |
+| `usteer` | signal and steering counters of every client, per access point (bracket paths) |
 
 ## Behaviour when things go wrong
 
