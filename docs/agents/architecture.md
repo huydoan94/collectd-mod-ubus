@@ -12,7 +12,10 @@
   `tests/unit_path.c` covers the path syntax and its error messages.
 - Side effects: one shared `ubus_context` guarded by one mutex; one collectd
   read callback per `<Query>`; dispatch from inside the synchronous
-  `ubus_invoke` reply callback.
+  `ubus_invoke` reply callback. Each query keeps its object id with the
+  connection it was looked up on (`ubus_conn`), and looks up again only on
+  "Not found" or after a reconnect: `ubus_lookup_id()` has no timeout,
+  `ubus_invoke()` does.
 - `collectd/build-glue.patch`: autotools, conf and pod changes in collectd's
   tree. `openwrt/packages.patch`: `utils/collectd` Makefile, init handler
   (`process_ubus`), UCI examples, `ubus.json`.

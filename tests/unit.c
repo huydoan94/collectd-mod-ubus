@@ -511,6 +511,159 @@ static void walk_several_wildcards(void) {
   blob_buf_free(&b);
 }
 
+/* Reply shapes a service may send after an update, or by mistake: random
+ * trees of tables, arrays and leaves of every blobmsg type, with keys that
+ * collide with path syntax, read through random paths. Run under
+ * AddressSanitizer, this checks that no reply can make the walk, naming or
+ * conversion read or write out of bounds. Deterministic seed. */
+static uint32_t fuzz_state = 0x2545F491;
+
+static uint32_t fuzz_next(void) {
+  fuzz_state ^= fuzz_state << 13;
+  fuzz_state ^= fuzz_state >> 17;
+  fuzz_state ^= fuzz_state << 5;
+  return fuzz_state;
+}
+
+static const char *fuzz_keys[] = {
+    "a",     "b",   "a.b", "*",      "0",   "1", "hostapd.phy1-ap0",
+    "aa:bb", "[x]", "\"",  "signal", "k-k", "@", "",
+};
+
+static void fuzz_tree(struct blob_buf *b, const char *name, int depth) {
+  uint32_t kind = fuzz_next() % (depth > 3 ? 8 : 10);
+  char long_key[300];
+
+  if (fuzz_next() % 16 == 0 && name != NULL) {
+    memset(long_key, 'k', sizeof(long_key) - 1);
+    long_key[sizeof(long_key) - 1] = '\0';
+    name = long_key;
+  }
+  switch (kind) {
+  case 0:
+    blobmsg_add_u8(b, name, (uint8_t)fuzz_next());
+    break;
+  case 1:
+    blobmsg_add_u16(b, name, (uint16_t)fuzz_next());
+    break;
+  case 2:
+    blobmsg_add_u32(b, name, fuzz_next());
+    break;
+  case 3:
+    blobmsg_add_u64(b, name, ((uint64_t)fuzz_next() << 32) | fuzz_next());
+    break;
+  case 4: {
+    double d[] = {-1.5, 0.0, 1e300, -1e300, NAN, INFINITY, 9.3e18};
+    blobmsg_add_double(b, name, d[fuzz_next() % STATIC_ARRAY_SIZE(d)]);
+    break;
+  }
+  case 5:
+    blobmsg_add_string(b, name, "12");
+    break;
+  case 6:
+    blobmsg_add_u8(b, name, fuzz_next() % 2); /* bool on the wire */
+    break;
+  case 7:
+    blobmsg_add_field(b, BLOBMSG_TYPE_UNSPEC, name, NULL, 0);
+    break;
+  default: {
+    bool table = kind == 8;
+    void *c = table ? blobmsg_open_table(b, name) : blobmsg_open_array(b, name);
+    uint32_t n = fuzz_next() % 5;
+    for (uint32_t i = 0; i < n; i++)
+      fuzz_tree(b,
+                table ? fuzz_keys[fuzz_next() % STATIC_ARRAY_SIZE(fuzz_keys)]
+                      : NULL,
+                depth + 1);
+    if (table)
+      blobmsg_close_table(b, c);
+    else
+      blobmsg_close_array(b, c);
+  }
+  }
+}
+
+static const char *fuzz_steps[] = {
+    "a",
+    "b",
+    "*",
+    "0",
+    "1",
+    "signal",
+    "[0]",
+    "[1]",
+    "[*]",
+    "[\"a.b\"]",
+    "['hostapd.phy1-ap0']",
+    "aa:bb",
+    "[\"*\"]",
+    "k-k",
+};
+
+static void fuzz_path(char *out, size_t size) {
+  size_t len = 0;
+  uint32_t n = 1 + fuzz_next() % 5;
+
+  out[0] = '\0';
+  for (uint32_t i = 0; i < n; i++) {
+    const char *step = fuzz_steps[fuzz_next() % STATIC_ARRAY_SIZE(fuzz_steps)];
+    const char *sep = (i == 0 || step[0] == '[') ? "" : ".";
+    int w = snprintf(out + len, size - len, "%s%s", sep, step);
+    if (w < 0 || (size_t)w >= size - len)
+      return;
+    len += (size_t)w;
+  }
+}
+
+static void fuzz_replies(void) {
+  const char *types[] = {"gauge", "derive", "counter", "absolute"};
+  long matched = 0, dispatched = 0, wildcard_matches = 0;
+
+  for (int round = 0; round < 12000; round++) {
+    ubus_value_t values[4];
+    ubus_query_t q = {.name = "fuzz", .values = values};
+    char paths[4][128];
+    struct blob_buf b = {0};
+
+    blob_buf_init(&b, 0);
+    uint32_t n = 1 + fuzz_next() % 6;
+    for (uint32_t i = 0; i < n; i++)
+      fuzz_tree(&b, fuzz_keys[fuzz_next() % STATIC_ARRAY_SIZE(fuzz_keys)], 0);
+
+    for (int i = 0; i < 4; i++) {
+      fuzz_path(paths[i], sizeof(paths[i]));
+      ubus_value_t *v = &q.values[q.values_num];
+      memset(v, 0, sizeof(*v));
+      if (path_parse(v, paths[i], NULL, 0) != 0)
+        continue;
+      v->path = paths[i];
+      v->type = (char *)types[fuzz_next() % STATIC_ARRAY_SIZE(types)];
+      const data_set_t *ds = plugin_get_ds(v->type);
+      const data_source_t *source = ds != NULL ? ds->ds : NULL;
+      v->ds_type = source != NULL ? source->type : DS_TYPE_GAUGE;
+      q.values_num++;
+    }
+
+    stub_reset();
+    query_dispatch_reply(&q, b.head);
+    dispatched += stub_dispatches_num;
+    query_dispatch_reply(&q, NULL);
+    for (size_t i = 0; i < q.values_num; i++) {
+      walk_record_t r = {0};
+      reply_walk(&q, &q.values[i], b.head, walk_record, &r);
+      matched += r.num;
+      if (value_wildcards(&q.values[i]) > 1)
+        wildcard_matches += r.num;
+    }
+    query_values_clear(&q);
+    blob_buf_free(&b);
+  }
+  /* The random paths must really reach numbers, or the test proves nothing. */
+  printf("fuzz: %ld matches (%ld under several \"*\"), %ld dispatched\n",
+         matched, wildcard_matches, dispatched);
+  EXPECT(matched > 2500 && wildcard_matches > 100 && dispatched > 1500);
+}
+
 int main(void) {
   path_syntax_tests();
   walk_several_wildcards();
@@ -531,6 +684,7 @@ int main(void) {
   dup_detect();
   dispatch_reply();
   dispatch_counter_skips_negative();
+  fuzz_replies();
   if (unit_failures) {
     fprintf(stderr, "unit: %d failure(s)\n", unit_failures);
     return 1;

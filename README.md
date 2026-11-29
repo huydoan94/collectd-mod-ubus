@@ -160,15 +160,25 @@ Ready-made configurations, as UCI (`.uci`) and as `collectd.conf` blocks
   logs one warning when a query starts failing and one info line when it
   recovers, not one per interval.
 - **Object missing** (for example a service not running): same, one warning
-  and one recovery line.
+  and one recovery line. When the service comes back, under a new object id,
+  the plugin finds it on the next read.
+- **Reply changes shape** (after an update, or a service misbehaving):
+  fields that are missing or not numbers are skipped; nothing is logged per
+  interval. Tested with wrong types, empty, 300-level deep and 500-entry
+  wide replies.
 - **Slow method:** each call waits at most `Timeout`; then the query skips
   that interval.
+- **ubusd alive but not answering:** calls time out after `Timeout` (one
+  warning, one recovery line). The plugin looks each object up once and
+  keeps its id, so it sends one message per query and interval.
 - **Invalid query** (unknown type, bad path, bad `args`, missing field,
   `Timeout` not shorter than the interval): an error names the query and the
   problem; that query is ignored and the others run.
-- **Limit:** looking up an object and connecting are answered by ubusd itself
-  and libubus gives them no timeout, so a ubusd that is alive but stopped
-  would hold up reads until it runs again.
+- **Limit:** looking up an object and connecting have no timeout in
+  libubus. They happen at the first read, after a reconnect and when an
+  object went away; if ubusd stops answering at exactly that moment, the
+  ubus queries wait until it answers again. collectd and its other plugins
+  keep running.
 
 ## Development
 

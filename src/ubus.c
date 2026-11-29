@@ -59,6 +59,8 @@ typedef struct {
   ubus_value_t *values;
   size_t values_num;
   c_complain_t complaint; /* logs a failed call once, and its recovery */
+  uint32_t object_id;     /* from the last lookup ... */
+  uint64_t object_conn;   /* ... on connection ubus_conn; 0: none */
 } ubus_query_t;
 
 static char *conf_socket; /* NULL: the libubus default */
@@ -75,6 +77,9 @@ static size_t queries_num;
  * so every use of it holds ubus_lock. */
 static struct ubus_context *ubus_ctx;
 static pthread_mutex_t ubus_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Counts successful (re)connections. Object ids belong to one ubusd, so a
+ * query's cached id is only used on the connection it was looked up on. */
+static uint64_t ubus_conn;
 
 static void value_free(ubus_value_t *v) {
   ubus_path_free(&v->steps);
@@ -603,22 +608,54 @@ static bool connection_lost(void) {
   return sock->eof;
 }
 
-/* Calls q's method once. Must hold ubus_lock. Returns 0 or UBUS_STATUS_*,
- * UBUS_STATUS_CONNECTION_FAILED whenever the connection is gone. */
-static int query_call(ubus_query_t *q) {
-  struct blob_buf *args = &q->args;
+/* Looks up q's object id on the current connection. Must hold ubus_lock. */
+static int query_lookup(ubus_query_t *q) {
   uint32_t id;
-  int status;
+  int status = ubus_lookup_id(ubus_ctx, q->object, &id);
+
+  if (status == 0) {
+    q->object_id = id;
+    q->object_conn = ubus_conn;
+  }
+  return status;
+}
+
+static int query_invoke(ubus_query_t *q) {
+  struct blob_buf *args = &q->args;
+  return ubus_invoke(ubus_ctx, q->object_id, q->method, args->head, query_reply,
+                     q, conf_timeout_ms);
+}
+
+/* Calls q's method once. Must hold ubus_lock. Returns 0 or UBUS_STATUS_*,
+ * UBUS_STATUS_CONNECTION_FAILED whenever the connection is gone.
+ *
+ * The object id is looked up once and kept: ubus_lookup_id() has no
+ * timeout, so a ubusd that is alive but not answering would block the read
+ * in a lookup, while ubus_invoke() gives up after Timeout. The id is looked
+ * up again when the object is gone (it may have restarted under a new id)
+ * and after a reconnect. */
+static int query_call(ubus_query_t *q) {
+  int status = 0;
+  bool looked_up = false;
 
   if (ubus_ctx == NULL) {
     ubus_ctx = ubus_connect(conf_socket);
     if (ubus_ctx == NULL)
       return UBUS_STATUS_CONNECTION_FAILED;
+    ubus_conn++;
   }
-  status = ubus_lookup_id(ubus_ctx, q->object, &id);
+  if (q->object_conn != ubus_conn) {
+    status = query_lookup(q);
+    looked_up = true;
+  }
   if (status == 0)
-    status = ubus_invoke(ubus_ctx, id, q->method, args->head, query_reply, q,
-                         conf_timeout_ms);
+    status = query_invoke(q);
+  if (status == UBUS_STATUS_NOT_FOUND && !looked_up && !connection_lost()) {
+    q->object_conn = 0;
+    status = query_lookup(q);
+    if (status == 0)
+      status = query_invoke(q);
+  }
   return connection_lost() ? UBUS_STATUS_CONNECTION_FAILED : status;
 }
 
@@ -631,8 +668,10 @@ static int ubus_plugin_read(user_data_t *ud) {
   /* ubusd restarted or went away: libubus does not reconnect by itself
    * outside uloop. Reconnect once and retry once per interval. */
   if (status == UBUS_STATUS_CONNECTION_FAILED && ubus_ctx != NULL &&
-      ubus_reconnect(ubus_ctx, conf_socket) == 0)
+      ubus_reconnect(ubus_ctx, conf_socket) == 0) {
+    ubus_conn++;
     status = query_call(q);
+  }
   pthread_mutex_unlock(&ubus_lock);
 
   if (status == 0)
@@ -674,6 +713,8 @@ static int ubus_plugin_init(void) {
   pthread_mutex_lock(&ubus_lock);
   ubus_ctx = ubus_connect(conf_socket);
   bool connected = ubus_ctx != NULL;
+  if (connected)
+    ubus_conn++;
   pthread_mutex_unlock(&ubus_lock);
   if (!connected)
     WARNING("ubus plugin: cannot connect to ubus%s%s; retrying on every read",

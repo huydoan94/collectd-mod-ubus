@@ -18,7 +18,11 @@ maintainer's.
   usteer `connected_clients` with `*.*` paths (signal, BTM capability and
   status of every client on both radios), sent to a metrics store.
 - Not verified: other targets (mips), CPU and memory cost.
-- Known limit: `ubus_lookup_id()` and connecting have no timeout in libubus.
+- Failure handling (host, `make check`): reply changing shape, object
+  flapping, ubusd killed mid-call, ubusd frozen; a randomized reply test
+  under ASan. Object ids are cached, so a frozen ubusd costs a timeout.
+- Known limit: `ubus_lookup_id()` and connecting have no timeout in libubus;
+  they now run only at the first read, after a reconnect or "Not found".
 - Deferred minors: queries share one lock, so slow queries can make others
   wait several timeouts; a change of failure kind is not logged again until
   recovery; reconnects are not logged.

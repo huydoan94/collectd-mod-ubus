@@ -211,6 +211,107 @@ case_brackets() {
 		fail "kick-count is '$(csv_last $c gauge-kick-count)'"
 }
 
+alive() { kill -0 "$pid_collectd" 2>/dev/null || fail "collectd is not running"; }
+
+# The service changes its reply: wrong types, missing fields, empty, very
+# deep and very wide replies. Values stop and come back; nothing crashes.
+case_reply_changes() {
+	json reply.json "$system_json"
+	start_ubusd
+	start_object test test "$dir/reply.json"
+	write_conf "$basic_queries"
+	start_collectd
+	wait_for 10 '[ "$(csv_lines test gauge-free)" -ge 2 ]' || fail "no values at start"
+	deep=$(awk 'BEGIN { for (i = 0; i < 300; i++) printf "{\"a\":"; printf "1"; for (i = 0; i < 300; i++) printf "}" }')
+	wide=$(awk 'BEGIN { printf "{\"radios\":{"; for (i = 0; i < 500; i++) printf "%s\"phy%d\":{\"load\":%d}", (i ? "," : ""), i, i; printf "}}" }')
+	for shape in '{"memory": "lots", "uptime": "1h", "radios": [1, 2]}' \
+		'{"memory": {"free": {"x": 1}}, "radios": {"phy0": "busy"}}' \
+		'{}' '{"memory": [4096], "uptime": true, "radios": {"phy0": {"load": "12"}}}' \
+		'{"memory": {"free": 1e300}, "uptime": -5, "radios": {"": {"load": null}}}' \
+		"$deep" "$wide"; do
+		json reply.json "$shape"
+		sleep 1.5
+		alive
+	done
+	[ "$(ls -d "$dir"/csv/it/ubus-test-phy* | wc -l)" -ge 500 ] || fail "wide reply not read"
+	json reply.json "$system_json"
+	resumed test gauge-free || fail "values did not resume"
+	[ "$(csv_last test gauge-free)" = "4096.000000" ] || fail "free is '$(csv_last test gauge-free)'"
+	[ "$(grep -c '\[error\]' "$dir/collectd.log")" = 0 ] || fail "errors logged"
+	alive
+}
+
+# The object disappears and returns, with a new id each time.
+case_object_flapping() {
+	json reply.json "$system_json"
+	start_ubusd
+	start_object test test "$dir/reply.json"
+	write_conf "$basic_queries"
+	start_collectd
+	wait_for 10 '[ "$(csv_lines test gauge-free)" -ge 2 ]' || fail "no values at start"
+	for i in 1 2 3 4 5; do
+		stop test
+		sleep 1.3
+		start_object test test "$dir/reply.json"
+		sleep 1.3
+		alive
+	done
+	resumed test gauge-free || fail "values did not resume"
+	w=$(log_count warning 'test') r=$(log_count info 'test.*recovered')
+	[ "$w" -le 5 ] && [ "$w" = "$r" ] || fail "warnings $w, recoveries $r"
+	alive
+}
+
+# ubusd killed while a call is waiting for its reply.
+case_ubusd_killed_mid_call() {
+	json reply.json "$system_json"
+	start_ubusd
+	start_object test test "$dir/reply.json"
+	write_conf "  Timeout 900
+$basic_queries
+  <Query \"slow\">
+    Object \"test\"
+    Method \"slow\"
+    Args \"{\\\"ms\\\": 700}\"
+    Interval 2
+    <Value>
+      Path \"uptime\"
+      Type \"uptime\"
+    </Value>
+  </Query>"
+	start_collectd
+	wait_for 10 '[ "$(csv_lines test gauge-free)" -ge 1 ]' || fail "no values at start"
+	for i in 1 2 3; do
+		sleep 0.7
+		stop test
+		stop ubusd
+		sleep 1
+		alive
+		start_ubusd
+		start_object test test "$dir/reply.json"
+	done
+	resumed test gauge-free || fail "values did not resume"
+	alive
+}
+
+# ubusd alive but not answering (stopped), then answering again. Reads must
+# time out rather than wait for ubusd, and resume afterwards.
+case_ubusd_frozen() {
+	json reply.json "$system_json"
+	start_ubusd
+	start_object test test "$dir/reply.json"
+	write_conf "$basic_queries"
+	start_collectd
+	wait_for 10 '[ "$(csv_lines test gauge-free)" -ge 2 ]' || fail "no values at start"
+	kill -STOP "$pid_ubusd"
+	wait_for 10 '[ "$(log_count warning "test.*timed out")" -ge 1 ]' ||
+		fail "no timeout while ubusd was frozen"
+	kill -CONT "$pid_ubusd"
+	resumed test gauge-free || fail "values did not resume"
+	[ "$(log_count info 'test.*recovered')" -ge 1 ] || fail "no recovery logged"
+	alive
+}
+
 case_object_missing() {
 	json reply.json "$system_json"
 	start_ubusd
@@ -389,7 +490,7 @@ $q
   </Query>" 'Colour'
 }
 
-all="basic args brackets object_missing object_restart ubusd_restart ubusd_late timeout bad_config"
+all="basic args brackets object_missing object_restart ubusd_restart ubusd_late timeout reply_changes object_flapping ubusd_killed_mid_call ubusd_frozen bad_config"
 [ ! -x "$tree/collectd" ] || [ ! -f "$tree/.libs/ubus.so" ] && {
 	echo "integration: CANNOT TEST: build with tools/host-collectd.sh first"
 	exit 1
