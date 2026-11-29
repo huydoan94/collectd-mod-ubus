@@ -29,7 +29,8 @@ line with jsonfilter's bracket form, `@["hostapd.phy1-ap0"][*].signal`.
 - jsonfilter's unions (`[a,b]`), filters (`[@.x > 1]`), comparisons,
   `&&`/`||`, regular expressions and the `label = path` form. They are
   rejected with an error, never ignored.
-- More than one `*` per path (unchanged: the `*` match names the series).
+- More than one `*` per path (unchanged here; later allowed, see
+  `2026-11-29-multi-wildcard-design.md`).
 - Negative array indexes (jsonfilter has none either).
 
 ## Approaches
@@ -80,8 +81,9 @@ ubus plugin: query "ap1": invalid Path "[\"a\"": unterminated string at offset 1
 ```
 
 Errors: empty key, unterminated string, invalid escape, string too long,
-NUL in string, missing `]`, more than one `*`, unsupported bracket content
-(unions, filters, negative or too large indexes), trailing characters.
+NUL in string, missing `]`, more than one `*` (dropped later), unsupported
+bracket content (unions, filters, negative or too large indexes), trailing
+characters.
 
 ## Structure
 

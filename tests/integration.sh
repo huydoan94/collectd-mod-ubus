@@ -179,7 +179,8 @@ case_args() {
 		fail "echo is '$(csv_last args gauge-echo)'"
 }
 
-# usteer keys its clients by hostapd object name, which contains a dot.
+# usteer keys its clients by hostapd object name, which contains a dot;
+# *.*.signal reads every client of every access point.
 case_brackets() {
 	json reply.json '{"hostapd.phy1-ap0": {"aa:bb:cc:dd:ee:01": {"signal": -67, "roam-state-machine": {"kick-count": 2}}}}'
 	start_ubusd
@@ -195,8 +196,14 @@ case_brackets() {
       Path "@[\"hostapd.phy1-ap0\"][*][\"roam-state-machine\"]['"'"'kick-count'"'"']"
       Type "gauge"
     </Value>
+    <Value>
+      Path "*.*.signal"
+      Type "signal_power"
+    </Value>
   </Query>'
 	start_collectd
+	wait_for 10 '[ "$(csv_last usteer-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01 signal_power-signal)" = "-67.000000" ]' ||
+		fail "*.*.signal is '$(csv_last usteer-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01 signal_power-signal)'"
 	c=usteer-aa_bb_cc_dd_ee_01
 	wait_for 10 '[ "$(csv_last $c signal_power-signal)" = "-67.000000" ]' ||
 		fail "signal is '$(csv_last $c signal_power-signal)'"

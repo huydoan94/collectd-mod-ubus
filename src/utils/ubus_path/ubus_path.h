@@ -47,7 +47,7 @@ typedef struct {
 typedef struct {
   ubus_path_step_t *steps;
   size_t steps_num;
-  int wildcard; /* index of the UBUS_PATH_ANY step, -1 if none */
+  size_t wildcards; /* number of UBUS_PATH_ANY steps */
 } ubus_path_t;
 
 /* Longest key a quoted string may hold after unescaping, as in jsonfilter. */

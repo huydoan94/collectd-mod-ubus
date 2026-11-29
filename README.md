@@ -54,9 +54,11 @@ ubus call system info
 - `memory.free` is the path to `free` inside `memory`.
 - `clients.0.signal` reads `signal` of the first element of an array
   `clients`.
-- One key may be `*`: `radios.*.load` reads `load` of every entry of
+- A key may be `*`: `radios.*.load` reads `load` of every entry of
   `radios`, and each entry becomes its own series (`radio-phy0`,
-  `radio-phy1`, …).
+  `radio-phy1`, …). Several `*` are allowed; the matched keys are joined
+  with `-` in path order (`*.*.signal` on usteer gives
+  `usteer-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01`).
 - A key that contains a dot (or a `[`) goes in brackets and quotes, as
   with `jsonfilter`. usteer keys its clients by access point:
 
@@ -67,6 +69,7 @@ ubus call system info
 
   `["hostapd.phy1-ap0"].*.signal` reads every client's signal on that
   access point; `hostapd.phy1-ap0.*.signal` would look for a key `hostapd`.
+  `*.*.signal` reads every client of every access point.
 
 A path that works with `jsonfilter -e` works here too, as long as it only
 selects keys, indexes and `*`: `@["hostapd.phy1-ap0"][*].signal`,
@@ -104,7 +107,7 @@ Each `value` is `<path> <type> [<type_instance> [<plugin_instance>]]`:
 | path | where the number is, as above |
 | type | a type from collectd's `types.db` with one value: `gauge`, `derive` (counters, turned into rates), `memory`, `uptime`, `percent`, `bytes`, `signal_power`, … |
 | type_instance | default: the last key of the path that is not `*`, or empty when that key equals the type |
-| plugin_instance | default: the query name; with a `*` in the path, `-<matched key>` is appended |
+| plugin_instance | default: the query name; for each `*` in the path, `-<matched key>` is appended |
 
 ## collectd.conf reference
 
@@ -149,7 +152,7 @@ Ready-made configurations, as UCI (`.uci`) and as `collectd.conf` blocks
 | `network-interface` | how long `wan` has been up |
 | `network-device` | byte and packet rates of one device (uses `args`) |
 | `dnsmasq` | DNS query and cache rates |
-| `usteer` | signal and steering counters of every client, per access point (bracket paths) |
+| `usteer` | signal and steering counters of every client of every access point (`*.*`) |
 
 ## Behaviour when things go wrong
 

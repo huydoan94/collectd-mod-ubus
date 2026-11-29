@@ -11,7 +11,8 @@ maintainer's.
 - Bracket paths (jsonfilter subset, 2026-11-29): host unit and integration
   tests; x86/64 SDK build, quilt refresh a no-op; on the x86/64 VM, UCI
   queries with bracket paths read an emulated usteer `connected_clients`
-  that returns a reply captured on a real router.
+  that returns a reply captured on a real router. Several `*` per path
+  (keys joined with `-`) added the same day.
 - Real hardware: an aarch64 filogic 25.12 router collects
   `network.device status` with a `*` path, sent to a metrics store.
 - Not verified: other targets (mips), real usteer with bracket paths, CPU

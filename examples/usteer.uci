@@ -1,19 +1,20 @@
 # Every Wi-Fi client usteer knows on this router, from
-# `ubus call usteer connected_clients`, whose keys are access point names
-# such as "hostapd.phy1-ap0": they contain a dot, so they go in brackets.
-# One query per access point; each client becomes ap1-<mac>. Adjust the
-# names to `ubus list 'hostapd.*'` on your router.
+# `ubus call usteer connected_clients`, which nests clients under access
+# point names such as "hostapd.phy1-ap0". The two "*" match the access
+# point and the client, so each client becomes
+# usteer-<access point>-<mac>, and access points added later are included.
 config plugin 'ubus'
 	option enable '1'
 
-config ubus_query 'ap0'
+config ubus_query 'usteer'
 	option object 'usteer'
 	option method 'connected_clients'
-	list value '["hostapd.phy0-ap0"].*.signal signal_power'
-	list value '["hostapd.phy0-ap0"].*.roam-state-machine.kick-count gauge'
+	list value '*.*.signal signal_power'
+	list value '*.*.roam-state-machine.kick-count gauge'
+	list value '*.*.bss-transition-response.status-code gauge btm_status'
 
-config ubus_query 'ap1'
-	option object 'usteer'
-	option method 'connected_clients'
-	list value '["hostapd.phy1-ap0"].*.signal signal_power'
-	list value '["hostapd.phy1-ap0"].*.roam-state-machine.kick-count gauge'
+# Only one access point: its name contains a dot, so it goes in brackets.
+#config ubus_query 'usteer_5g'
+#	option object 'usteer'
+#	option method 'connected_clients'
+#	list value '["hostapd.phy1-ap0"].*.signal signal_power'

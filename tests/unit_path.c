@@ -10,7 +10,7 @@
 
 /* Parses str and checks it gives exactly the steps in spec: one entry per
  * step, "*" for UBUS_PATH_ANY, "#N" for UBUS_PATH_INDEX N, else the key. */
-static void ok(const char *str, int wildcard, size_t n, ...) {
+static void ok(const char *str, size_t wildcards, size_t n, ...) {
   ubus_path_t path;
   char err[128];
   va_list ap;
@@ -20,9 +20,9 @@ static void ok(const char *str, int wildcard, size_t n, ...) {
     unit_failures++;
     return;
   }
-  if (path.wildcard != wildcard) {
-    fprintf(stderr, "path ok: \"%s\": wildcard %d, expected %d\n", str,
-            path.wildcard, wildcard);
+  if (path.wildcards != wildcards) {
+    fprintf(stderr, "path ok: \"%s\": %zu wildcards, expected %zu\n", str,
+            path.wildcards, wildcards);
     unit_failures++;
   }
   if (path.steps_num != n) {
@@ -73,45 +73,52 @@ static void bad(const char *str, const char *want) {
             want);
     unit_failures++;
   }
-  EXPECT(path.steps == NULL && path.steps_num == 0 && path.wildcard == -1);
+  EXPECT(path.steps == NULL && path.steps_num == 0 && path.wildcards == 0);
 }
 
 static void path_dot_form(void) {
-  ok("memory.free", -1, 2, "memory", "free");
-  ok("uptime", -1, 1, "uptime");
-  ok("*.load", 0, 2, "*", "load");
-  ok("clients.0.signal", -1, 3, "clients", "0", "signal");
-  ok("aa:bb:cc.roam-state-machine.kick-count", -1, 3, "aa:bb:cc",
+  ok("memory.free", 0, 2, "memory", "free");
+  ok("uptime", 0, 1, "uptime");
+  ok("*.load", 1, 2, "*", "load");
+  ok("clients.0.signal", 0, 3, "clients", "0", "signal");
+  ok("aa:bb:cc.roam-state-machine.kick-count", 0, 3, "aa:bb:cc",
      "roam-state-machine", "kick-count");
-  ok("a]b.c'd\"e", -1, 2, "a]b", "c'd\"e");
-  ok("a*.*b", -1, 2, "a*", "*b");
-  ok("@", -1, 1, "@");
-  ok("@foo.$bar", -1, 2, "@foo", "$bar");
+  ok("a]b.c'd\"e", 0, 2, "a]b", "c'd\"e");
+  ok("a*.*b", 0, 2, "a*", "*b");
+  ok("@", 0, 1, "@");
+  ok("@foo.$bar", 0, 2, "@foo", "$bar");
 }
 
 static void path_jsonfilter_form(void) {
-  ok("@.memory.free", -1, 2, "memory", "free");
-  ok("$.memory.free", -1, 2, "memory", "free");
+  ok("@.memory.free", 0, 2, "memory", "free");
+  ok("$.memory.free", 0, 2, "memory", "free");
   ok("@[\"hostapd.phy1-ap0\"][*].signal", 1, 3, "hostapd.phy1-ap0", "*",
      "signal");
   ok("[\"hostapd.phy1-ap0\"].*.signal", 1, 3, "hostapd.phy1-ap0", "*",
      "signal");
-  ok("clients[0].signal", -1, 3, "clients", "#0", "signal");
-  ok("a['b.c']['d']", -1, 3, "a", "b.c", "d");
-  ok("@.a[ \"b\" ][ 12 ][ * ]", 3, 4, "a", "b", "#12", "*");
-  ok("@['ipv4-address'][0].address", -1, 3, "ipv4-address", "#0", "address");
-  ok("[\"*\"]", -1, 1, "*");
-  ok("[\"\"]", -1, 1, "");
+  ok("clients[0].signal", 0, 3, "clients", "#0", "signal");
+  ok("a['b.c']['d']", 0, 3, "a", "b.c", "d");
+  ok("@.a[ \"b\" ][ 12 ][ * ]", 1, 4, "a", "b", "#12", "*");
+  ok("@['ipv4-address'][0].address", 0, 3, "ipv4-address", "#0", "address");
+  ok("[\"*\"]", 0, 1, "*"); /* a key named "*", not a wildcard */
+  ok("[\"\"]", 0, 1, "");
+}
+
+static void path_several_wildcards(void) {
+  ok("*.*.signal", 2, 3, "*", "*", "signal");
+  ok("*.x.*", 2, 3, "*", "x", "*");
+  ok("[*][*][*]", 3, 3, "*", "*", "*");
+  ok("@[*][\"a.b\"].*", 2, 3, "*", "a.b", "*");
 }
 
 static void path_escapes(void) {
-  ok("[\"a\\\"b\"]", -1, 1, "a\"b");
-  ok("['it\\'s']", -1, 1, "it's");
-  ok("[\"\\\\\"]", -1, 1, "\\");
-  ok("[\"\\x41\\101\\u00e9\\n\\t\"]", -1, 1, "AA\xc3\xa9\n\t");
-  ok("[\"\\q\\.\"]", -1, 1, "q.");
-  ok("[\"\\u20ac\"]", -1, 1, "\xe2\x82\xac");
-  ok("[\"\\377\"]", -1, 1, "\xc3\xbf");
+  ok("[\"a\\\"b\"]", 0, 1, "a\"b");
+  ok("['it\\'s']", 0, 1, "it's");
+  ok("[\"\\\\\"]", 0, 1, "\\");
+  ok("[\"\\x41\\101\\u00e9\\n\\t\"]", 0, 1, "AA\xc3\xa9\n\t");
+  ok("[\"\\q\\.\"]", 0, 1, "q.");
+  ok("[\"\\u20ac\"]", 0, 1, "\xe2\x82\xac");
+  ok("[\"\\377\"]", 0, 1, "\xc3\xbf");
 }
 
 static void path_string_limit(void) {
@@ -120,7 +127,7 @@ static void path_string_limit(void) {
   memset(want, 'k', 127);
   want[127] = '\0';
   snprintf(str, sizeof(str), "[\"%s\"]", want);
-  ok(str, -1, 1, want);
+  ok(str, 0, 1, want);
   snprintf(str, sizeof(str), "[\"%sk\"]", want);
   bad(str, "string longer than 127 bytes at offset 1");
 }
@@ -132,8 +139,6 @@ static void path_errors(void) {
   bad("a.", "empty key at offset 2");
   bad("@.", "empty key at offset 2");
   bad("a.[0]", "empty key at offset 2");
-  bad("*.x.*", "more than one \"*\" at offset 4");
-  bad("[*][*]", "more than one \"*\" at offset 4");
   bad("[\"a", "unterminated string at offset 1");
   bad("[\"a\\", "unterminated string at offset 1");
   bad("[\"a\"", "missing \"]\" at offset 0");
@@ -163,6 +168,7 @@ static void path_null_err(void) {
 void path_syntax_tests(void) {
   path_dot_form();
   path_jsonfilter_form();
+  path_several_wildcards();
   path_escapes();
   path_string_limit();
   path_errors();

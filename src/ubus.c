@@ -90,13 +90,14 @@ static int path_parse(ubus_value_t *v, const char *str, char *err,
   return ubus_path_parse(&v->steps, str, err, err_size);
 }
 
-static bool value_has_wildcard(const ubus_value_t *v) {
+static size_t value_wildcards(const ubus_value_t *v) {
   const ubus_path_t *path = &v->steps;
-  return path->wildcard >= 0;
+  return path->wildcards;
 }
 
-/* Called once per numeric leaf a value's path matches; key is the table key
- * or array index the "*" step matched, NULL without a wildcard. */
+/* Called once per numeric leaf a value's path matches; key is the table keys
+ * or array indexes the "*" steps matched, joined with "-" in path order, or
+ * NULL without a wildcard. */
 typedef void (*walk_cb)(const ubus_query_t *q, const ubus_value_t *v,
                         const char *key, struct blob_attr *leaf, void *ctx);
 
@@ -177,7 +178,15 @@ static void walk_level(const ubus_query_t *q, const ubus_value_t *v, void *data,
         (is_array ? index - 1 != wanted : strcmp(child_key, step->key) != 0))
       continue;
 
-    const char *match = wildcard ? child_key : key;
+    /* The keys matched by "*" steps so far, joined with "-". */
+    char joined[2 * DATA_MAX_NAME_LEN];
+    const char *match = key;
+    if (wildcard && key != NULL) {
+      snprintf(joined, sizeof(joined), "%s-%s", key, child_key);
+      match = joined;
+    } else if (wildcard) {
+      match = child_key;
+    }
     if (last) {
       if (attr_is_number(child)) {
         cb(q, v, match, child, ctx);
@@ -304,19 +313,36 @@ static int query_args_set(ubus_query_t *q, const char *json) {
 }
 
 /* Returns -1 if two values of q would always dispatch under the same
- * identifier. Wildcard values are compared with an empty key: two of them
- * with the same names collide on every key both match. */
+ * identifier. Wildcard values are compared with empty keys, one per "*"
+ * (joined: n-1 dashes): two of them with the same names collide on every
+ * key both match. */
+/* The key value_identity() gets for v with every "*" matching an empty key:
+ * NULL without wildcards, else n-1 dashes in buf. */
+static const char *placeholder_keys(const ubus_value_t *v, char *buf,
+                                    size_t size) {
+  size_t n = value_wildcards(v);
+
+  if (n == 0)
+    return NULL;
+  size_t dashes = n - 1 < size - 1 ? n - 1 : size - 1;
+  memset(buf, '-', dashes);
+  buf[dashes] = '\0';
+  return buf;
+}
+
 static int query_check_duplicates(const ubus_query_t *q) {
   for (size_t i = 0; i < q->values_num; i++) {
     value_list_t a = VALUE_LIST_INIT;
     const ubus_value_t *va = &q->values[i];
 
-    value_identity(q, va, value_has_wildcard(va) ? "" : NULL, &a);
+    char keys_a[DATA_MAX_NAME_LEN];
+    value_identity(q, va, placeholder_keys(va, keys_a, sizeof(keys_a)), &a);
     for (size_t j = i + 1; j < q->values_num; j++) {
       value_list_t b = VALUE_LIST_INIT;
       const ubus_value_t *vb = &q->values[j];
 
-      value_identity(q, vb, value_has_wildcard(vb) ? "" : NULL, &b);
+      char keys_b[DATA_MAX_NAME_LEN];
+      value_identity(q, vb, placeholder_keys(vb, keys_b, sizeof(keys_b)), &b);
       if (strcmp(a.plugin_instance, b.plugin_instance) == 0 &&
           strcmp(a.type, b.type) == 0 &&
           strcmp(a.type_instance, b.type_instance) == 0) {
@@ -370,7 +396,7 @@ static void query_free(ubus_query_t *q) {
 
 /* Parses a <Value> block into a new value of q. Returns 0 or -1. */
 static int value_config(ubus_query_t *q, oconfig_item_t *ci) {
-  ubus_value_t v = {.steps = {.wildcard = -1}};
+  ubus_value_t v = {0};
   char err[128];
   int status = 0;
 

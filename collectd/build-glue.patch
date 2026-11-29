@@ -118,7 +118,7 @@
  #	SocketGroup "collectd"
 --- a/src/collectd.conf.pod
 +++ b/src/collectd.conf.pod
-@@ -10043,6 +10043,108 @@ matched.
+@@ -10043,6 +10043,110 @@ matched.
  
  =back
  
@@ -194,10 +194,12 @@
 +are selected by index (C<clients.0.signal>). A key that contains a dot or a
 +C<[> is written in brackets and quotes, as with B<jsonfilter>:
 +C<Path "[\"hostapd.phy1-ap0\"].*.signal">. B<jsonfilter>'s C<@.> prefix,
-+C<[0]> and C<[*]> work too; its filters and unions do not. One key may be
++C<[0]> and C<[*]> work too; its filters and unions do not. A key may be
 +B<*>: it matches every key of a table, or every element of an array, at that
 +level, and the matched key is appended to the plugin instance
-+(C<radio-phy0>). Strings, tables and missing fields are skipped. Required.
++(C<radio-phy0>). With several B<*>, every matched key is appended, in path
++order (C<usteer-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01> for C<*.*.signal>).
++Strings, tables and missing fields are skipped. Required.
 +
 +=item B<Type> I<Type>
 +

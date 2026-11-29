@@ -235,6 +235,12 @@ static void identity_defaults(void) {
 
   identity("q", "load[2]", "gauge", NULL, NULL, NULL, &vl);
   EXPECT(strcmp(vl.type_instance, "2") == 0);
+
+  /* Several wildcards: the joined keys follow the query name. */
+  identity("usteer-sta", "*.*.signal", "signal_power", NULL, NULL,
+           "hostapd.phy1-ap0-aa:bb", &vl);
+  EXPECT(strcmp(vl.plugin_instance, "usteer-sta-hostapd.phy1-ap0-aa_bb") == 0);
+  EXPECT(strcmp(vl.type_instance, "signal") == 0);
 }
 
 static void sanitize_long_and_odd_keys(void) {
@@ -323,6 +329,17 @@ static void dup_detect(void) {
   add_value(&q, "*.load", "percent", NULL);
   add_value(&q, "radios.*.load", "percent", NULL);
   EXPECT(query_check_duplicates(&q) == -1);
+  query_values_clear(&q);
+
+  add_value(&q, "*.*.signal", "signal_power", NULL);
+  add_value(&q, "[*][*].signal", "signal_power", NULL);
+  EXPECT(query_check_duplicates(&q) == -1);
+  query_values_clear(&q);
+
+  /* Different numbers of keys give different names. */
+  add_value(&q, "*.signal", "signal_power", NULL);
+  add_value(&q, "*.*.signal", "signal_power", NULL);
+  EXPECT(query_check_duplicates(&q) == 0);
   query_values_clear(&q);
 }
 
@@ -440,8 +457,63 @@ static void walk_index_kinds(void) {
   blob_buf_free(&b);
 }
 
+/* {"hostapd.phy0-ap0": {"ee:01": {"signal": -26}},
+ *  "hostapd.phy1-ap0": {"aa:bb": {"signal": -67}, "cc:dd": {"signal": -75}},
+ *  "m": [[1, 2], [3]]} */
+static void build_two_levels(struct blob_buf *b) {
+  blob_buf_init(b, 0);
+  void *ap = blobmsg_open_table(b, "hostapd.phy0-ap0");
+  void *t = blobmsg_open_table(b, "ee:01");
+  blobmsg_add_u32(b, "signal", (uint32_t)-26);
+  blobmsg_close_table(b, t);
+  blobmsg_close_table(b, ap);
+  ap = blobmsg_open_table(b, "hostapd.phy1-ap0");
+  t = blobmsg_open_table(b, "aa:bb");
+  blobmsg_add_u32(b, "signal", (uint32_t)-67);
+  blobmsg_close_table(b, t);
+  t = blobmsg_open_table(b, "cc:dd");
+  blobmsg_add_u32(b, "signal", (uint32_t)-75);
+  blobmsg_close_table(b, t);
+  blobmsg_close_table(b, ap);
+  void *m = blobmsg_open_array(b, "m");
+  void *row = blobmsg_open_array(b, NULL);
+  blobmsg_add_u32(b, NULL, 1);
+  blobmsg_add_u32(b, NULL, 2);
+  blobmsg_close_array(b, row);
+  row = blobmsg_open_array(b, NULL);
+  blobmsg_add_u32(b, NULL, 3);
+  blobmsg_close_array(b, row);
+  blobmsg_close_array(b, m);
+}
+
+static void walk_several_wildcards(void) {
+  struct blob_buf b = {0};
+  build_two_levels(&b);
+
+  walk_record_t r = walk(&b, "*.*.signal");
+  EXPECT(r.num == 3);
+  EXPECT(r.num == 3 && strcmp(r.keys[0], "hostapd.phy0-ap0-ee:01") == 0 &&
+         r.ints[0] == -26);
+  EXPECT(r.num == 3 && strcmp(r.keys[1], "hostapd.phy1-ap0-aa:bb") == 0 &&
+         r.ints[1] == -67);
+  EXPECT(r.num == 3 && strcmp(r.keys[2], "hostapd.phy1-ap0-cc:dd") == 0 &&
+         r.ints[2] == -75);
+
+  r = walk(&b, "m[*][*]");
+  EXPECT(r.num == 3);
+  EXPECT(r.num == 3 && strcmp(r.keys[0], "0-0") == 0 && r.ints[0] == 1);
+  EXPECT(r.num == 3 && strcmp(r.keys[1], "0-1") == 0 && r.ints[1] == 2);
+  EXPECT(r.num == 3 && strcmp(r.keys[2], "1-0") == 0 && r.ints[2] == 3);
+
+  /* A literal step between two wildcards. */
+  r = walk(&b, "*.aa:bb.*");
+  EXPECT(r.num == 1 && strcmp(r.keys[0], "hostapd.phy1-ap0-signal") == 0);
+  blob_buf_free(&b);
+}
+
 int main(void) {
   path_syntax_tests();
+  walk_several_wildcards();
   walk_dotted_keys();
   walk_index_kinds();
   walk_table_leaf();

@@ -64,11 +64,6 @@ static int step_add(parser_t *p, ubus_path_kind_t kind, char *key, long index,
 
   if (key == NULL)
     return fail(p, pos, "out of memory");
-  if (kind == UBUS_PATH_ANY && path->wildcard >= 0) {
-    free(key);
-    return fail(p, pos, "more than one \"*\"");
-  }
-
   ubus_path_step_t *steps =
       realloc(path->steps, (path->steps_num + 1) * sizeof(*steps));
   if (steps == NULL) {
@@ -77,7 +72,7 @@ static int step_add(parser_t *p, ubus_path_kind_t kind, char *key, long index,
   }
   path->steps = steps;
   if (kind == UBUS_PATH_ANY)
-    path->wildcard = (int)path->steps_num;
+    path->wildcards++;
   steps[path->steps_num++] =
       (ubus_path_step_t){.kind = kind, .key = key, .index = index};
   return 0;
@@ -307,7 +302,7 @@ int ubus_path_parse(ubus_path_t *path, const char *str, char *err,
 
   path->steps = NULL;
   path->steps_num = 0;
-  path->wildcard = -1;
+  path->wildcards = 0;
   if (err != NULL && err_size > 0)
     err[0] = '\0';
 
@@ -345,5 +340,5 @@ void ubus_path_free(ubus_path_t *path) {
   free(path->steps);
   path->steps = NULL;
   path->steps_num = 0;
-  path->wildcard = -1;
+  path->wildcards = 0;
 }
