@@ -14,9 +14,10 @@ maintainer's.
   that returns a reply captured on a real router. Several `*` per path
   (keys joined with `-`) added the same day.
 - Real hardware: an aarch64 filogic 25.12 router collects
-  `network.device status` with a `*` path, sent to a metrics store.
-- Not verified: other targets (mips), real usteer with bracket paths, CPU
-  and memory cost.
+  `network.device status` with a `*` path, and a second one collects
+  usteer `connected_clients` with `*.*` paths (signal, BTM capability and
+  status of every client on both radios), sent to a metrics store.
+- Not verified: other targets (mips), CPU and memory cost.
 - Known limit: `ubus_lookup_id()` and connecting have no timeout in libubus.
 - Deferred minors: queries share one lock, so slow queries can make others
   wait several timeouts; a change of failure kind is not logged again until
