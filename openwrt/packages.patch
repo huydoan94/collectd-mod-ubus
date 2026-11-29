@@ -19,10 +19,10 @@ index daae23a..b53491d 100644
  $(eval $(call BuildPlugin,uptime,uptime status input,uptime,))
  $(eval $(call BuildPlugin,users,user logged in status input,users,))
 diff --git a/utils/collectd/files/collectd.init b/utils/collectd/files/collectd.init
-index 1de251c..58d834c 100644
+index 1de251c..4e60a76 100644
 --- a/utils/collectd/files/collectd.init
 +++ b/utils/collectd/files/collectd.init
-@@ -461,6 +461,81 @@ process_generic() {
+@@ -461,6 +461,104 @@ process_generic() {
  	}
  }
  
@@ -48,15 +48,36 @@ index 1de251c..58d834c 100644
 +	printf "\\t\\t<Value>\n" >> "$COLLECTD_CONF"
 +	printf "\\t\\t\\tPath %s\n" "$(ubus_quote "$path")" >> "$COLLECTD_CONF"
 +	printf "\\t\\t\\tType %s\n" "$(ubus_quote "$type")" >> "$COLLECTD_CONF"
++	[ -z "$ubus_map" ] || printf "\\t\\t\\tMap %s\n" "$(ubus_quote "$ubus_map")" >> "$COLLECTD_CONF"
 +	[ -z "$type_instance" ] || printf "\\t\\t\\tTypeInstance %s\n" "$(ubus_quote "$type_instance")" >> "$COLLECTD_CONF"
 +	[ -z "$plugin_instance" ] || printf "\\t\\t\\tPluginInstance %s\n" "$(ubus_quote "$plugin_instance")" >> "$COLLECTD_CONF"
++	printf "\\t\\t</Value>\n" >> "$COLLECTD_CONF"
++}
++
++# One "list lookup '<path> <name>'": a table of names other queries use with
++# "option map".
++process_ubus_lookup() {
++	local path name
++
++	set -f
++	# shellcheck disable=SC2086
++	set -- $1
++	set +f
++	path="$1" name="$2"
++	[ -n "$path" ] && [ -n "$name" ] || {
++		$LOG notice "ubus: lookup '$*' needs a path and a name; ignored"
++		return 0
++	}
++
++	printf "\\t\\t<Value %s>\n" "$(ubus_quote "$name")" >> "$COLLECTD_CONF"
++	printf "\\t\\t\\tPath %s\n" "$(ubus_quote "$path")" >> "$COLLECTD_CONF"
 +	printf "\\t\\t</Value>\n" >> "$COLLECTD_CONF"
 +}
 +
 +process_ubus_query() {
 +	local cfg="$1"
 +
-+	local enable name object method interval args
++	local enable name object method interval args ubus_map
 +
 +	config_get_bool enable "$cfg" enable 1
 +	[ "$enable" = "1" ] || return 0
@@ -79,7 +100,9 @@ index 1de251c..58d834c 100644
 +	config_get args "$cfg" args
 +	[ -z "$args" ] || printf "\\t\\tArgs %s\n" "$(ubus_quote "$args")" >> "$COLLECTD_CONF"
 +
++	config_get ubus_map "$cfg" map
 +	config_list_foreach "$cfg" value process_ubus_value
++	config_list_foreach "$cfg" lookup process_ubus_lookup
 +	printf "\\t</Query>\n" >> "$COLLECTD_CONF"
 +}
 +
@@ -104,7 +127,7 @@ index 1de251c..58d834c 100644
  process_plugins() {
  	local cfg="$1"
  
-@@ -505,6 +580,10 @@ process_plugins() {
+@@ -505,6 +603,10 @@ process_plugins() {
  			CONFIG_STRING=""
  			process_mqtt
  			;;

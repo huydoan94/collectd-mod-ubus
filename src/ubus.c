@@ -39,15 +39,29 @@
 
 #include <poll.h>
 
-/* One configured <Value>: where to find a number in the reply and how to
- * name and type it. */
+/* One entry of a lookup table: a key the lookup path's "*" matched and the
+ * string found there. */
 typedef struct {
+  char *key;
+  char *name;
+} ubus_name_t;
+
+/* One configured <Value>: where to find a number in the reply and how to
+ * name and type it. A named <Value NAME> is a lookup instead: it collects
+ * the strings its path finds into a table, which other values use through
+ * Map to name their series; it is never dispatched. */
+typedef struct ubus_value_s {
   char *path;            /* as configured */
   ubus_path_t steps;     /* path parsed by ubus_path_parse() */
   char *type;            /* collectd type, single data source */
   char *type_instance;   /* NULL: default rule */
   char *plugin_instance; /* NULL: the query name */
   int ds_type;           /* DS_TYPE_*, set at init */
+  char *name;            /* lookup values only */
+  ubus_name_t *names;    /* lookup values: the table from the last reply */
+  size_t names_num;
+  char *map;                         /* Map "query[.value]" as configured */
+  const struct ubus_value_s *mapped; /* resolved at init */
 } ubus_value_t;
 
 /* One configured <Query>: a method call and the values taken from its
@@ -96,8 +110,21 @@ static pthread_mutex_t ubus_lock = PTHREAD_MUTEX_INITIALIZER;
  * query's cached id is only used on the connection it was looked up on. */
 static uint64_t ubus_conn;
 
+static void names_free(ubus_name_t *names, size_t num) {
+  for (size_t i = 0; i < num; i++) {
+    sfree(names[i].key);
+    sfree(names[i].name);
+  }
+  sfree(names);
+}
+
 static void value_free(ubus_value_t *v) {
   ubus_path_free(&v->steps);
+  names_free(v->names, v->names_num);
+  v->names = NULL;
+  v->names_num = 0;
+  sfree(v->name);
+  sfree(v->map);
   sfree(v->path);
   sfree(v->type);
   sfree(v->type_instance);
@@ -115,11 +142,13 @@ static size_t value_wildcards(const ubus_value_t *v) {
   return path->wildcards;
 }
 
-/* Called once per numeric leaf a value's path matches; key is the table keys
- * or array indexes the "*" steps matched, joined with "-" in path order, or
- * NULL without a wildcard. */
+/* Called once per leaf a value's path matches: a number, or a string for a
+ * lookup value. key is the table keys or array indexes the "*" steps
+ * matched, joined with "-" in path order, or NULL without a wildcard; last
+ * is the key the last "*" matched (the end of key). */
 typedef void (*walk_cb)(const ubus_query_t *q, const ubus_value_t *v,
-                        const char *key, struct blob_attr *leaf, void *ctx);
+                        const char *key, const char *last,
+                        struct blob_attr *leaf, void *ctx);
 
 static bool attr_is_number(const struct blob_attr *attr) {
   switch (blobmsg_type(attr)) {
@@ -160,7 +189,7 @@ static long index_parse(const char *key) {
  * digits; an index step matches an array element only. */
 static void walk_level(const ubus_query_t *q, const ubus_value_t *v, void *data,
                        size_t len, int container, size_t depth, const char *key,
-                       walk_cb cb, void *ctx) {
+                       const char *last_key, walk_cb cb, void *ctx) {
   const ubus_path_t *path = &v->steps;
   const ubus_path_step_t *step = &path->steps[depth];
   bool is_array = container == BLOBMSG_TYPE_ARRAY;
@@ -201,6 +230,7 @@ static void walk_level(const ubus_query_t *q, const ubus_value_t *v, void *data,
     /* The keys matched by "*" steps so far, joined with "-". */
     char joined[2 * DATA_MAX_NAME_LEN];
     const char *match = key;
+    const char *match_last = wildcard ? child_key : last_key;
     if (wildcard && key != NULL) {
       snprintf(joined, sizeof(joined), "%s-%s", key, child_key);
       match = joined;
@@ -208,15 +238,18 @@ static void walk_level(const ubus_query_t *q, const ubus_value_t *v, void *data,
       match = child_key;
     }
     if (last) {
-      if (attr_is_number(child)) {
-        cb(q, v, match, child, ctx);
+      bool wanted_leaf = v->name != NULL
+                             ? blobmsg_type(child) == BLOBMSG_TYPE_STRING
+                             : attr_is_number(child);
+      if (wanted_leaf) {
+        cb(q, v, match, match_last, child, ctx);
       } else {
-        DEBUG("ubus plugin: query \"%s\": \"%s\" is not a number", q->name,
-              v->path);
+        DEBUG("ubus plugin: query \"%s\": \"%s\" is not a %s", q->name, v->path,
+              v->name != NULL ? "string" : "number");
       }
     } else if (attr_is_container(child)) {
       walk_level(q, v, blobmsg_data(child), blobmsg_data_len(child),
-                 blobmsg_type(child), depth + 1, match, cb, ctx);
+                 blobmsg_type(child), depth + 1, match, match_last, cb, ctx);
     }
     if (!wildcard)
       return;
@@ -232,7 +265,7 @@ static void reply_walk(const ubus_query_t *q, const ubus_value_t *v,
   if (msg == NULL || path->steps_num == 0)
     return;
   walk_level(q, v, blob_data(msg), blob_len(msg), BLOBMSG_TYPE_TABLE, 0, NULL,
-             cb, ctx);
+             NULL, cb, ctx);
 }
 
 /* Converts a numeric leaf for a data source of ds_type. Returns -1 when the
@@ -355,12 +388,26 @@ static int query_check_duplicates(const ubus_query_t *q) {
     value_list_t a = VALUE_LIST_INIT;
     const ubus_value_t *va = &q->values[i];
 
+    if (va->name != NULL) {
+      for (size_t j = i + 1; j < q->values_num; j++) {
+        const ubus_value_t *vb = &q->values[j];
+        if (vb->name != NULL && strcmp(va->name, vb->name) == 0) {
+          ERROR("ubus plugin: query \"%s\": two <Value \"%s\"> lookups",
+                q->name, va->name);
+          return -1;
+        }
+      }
+      continue;
+    }
+
     char keys_a[DATA_MAX_NAME_LEN];
     value_identity(q, va, placeholder_keys(va, keys_a, sizeof(keys_a)), &a);
     for (size_t j = i + 1; j < q->values_num; j++) {
       value_list_t b = VALUE_LIST_INIT;
       const ubus_value_t *vb = &q->values[j];
 
+      if (vb->name != NULL)
+        continue;
       char keys_b[DATA_MAX_NAME_LEN];
       value_identity(q, vb, placeholder_keys(vb, keys_b, sizeof(keys_b)), &b);
       if (strcmp(a.plugin_instance, b.plugin_instance) == 0 &&
@@ -377,16 +424,41 @@ static int query_check_duplicates(const ubus_query_t *q) {
   return 0;
 }
 
+/* The name lookup value v maps key to (compared ignoring case, as MAC
+ * addresses come in either), or NULL. */
+static const char *lookup_name(const ubus_value_t *v, const char *key) {
+  for (size_t i = 0; i < v->names_num; i++) {
+    const ubus_name_t *n = &v->names[i];
+    if (strcasecmp(n->key, key) == 0)
+      return n->name;
+  }
+  return NULL;
+}
+
 static void dispatch_leaf(const ubus_query_t *q, const ubus_value_t *v,
-                          const char *key, struct blob_attr *leaf, void *ctx) {
+                          const char *key, const char *last,
+                          struct blob_attr *leaf, void *ctx) {
   value_list_t vl = VALUE_LIST_INIT;
   value_t value;
+  char renamed[2 * DATA_MAX_NAME_LEN];
 
   (void)ctx;
   if (value_convert(leaf, v->ds_type, &value) != 0) {
     DEBUG("ubus plugin: query \"%s\": \"%s\" does not fit type \"%s\"", q->name,
           v->path, v->type);
     return;
+  }
+  /* Map: the key the last "*" matched is replaced with its name. */
+  const char *name =
+      v->mapped != NULL && last != NULL ? lookup_name(v->mapped, last) : NULL;
+  /* key ends with last, unless joining long keys cut it short. */
+  size_t key_len = key != NULL ? strlen(key) : 0;
+  size_t last_len = last != NULL ? strlen(last) : 0;
+  if (name != NULL && last_len <= key_len &&
+      strcmp(key + key_len - last_len, last) == 0) {
+    snprintf(renamed, sizeof(renamed), "%.*s%s", (int)(key_len - last_len), key,
+             name);
+    key = renamed;
   }
   value_identity(q, v, key, &vl);
   vl.values = &value;
@@ -395,10 +467,56 @@ static void dispatch_leaf(const ubus_query_t *q, const ubus_value_t *v,
   plugin_dispatch_values(&vl);
 }
 
-/* Dispatches every configured value found in a reply of q. */
+/* Collects the strings a lookup value's path finds into a new table. */
+typedef struct {
+  ubus_name_t *names;
+  size_t num;
+} names_collect_t;
+
+static void collect_name(const ubus_query_t *q, const ubus_value_t *v,
+                         const char *key, const char *last,
+                         struct blob_attr *leaf, void *ctx) {
+  names_collect_t *c = ctx;
+  const char *name = blobmsg_get_string(leaf);
+
+  (void)q;
+  (void)v;
+  (void)last;
+  if (key == NULL || name == NULL || name[0] == '\0')
+    return;
+  ubus_name_t *names = realloc(c->names, (c->num + 1) * sizeof(*names));
+  if (names == NULL)
+    return;
+  c->names = names;
+  ubus_name_t *n = &names[c->num];
+  n->key = strdup(key);
+  n->name = strdup(name);
+  if (n->key == NULL || n->name == NULL) {
+    sfree(n->key);
+    sfree(n->name);
+    return;
+  }
+  c->num++;
+}
+
+/* Dispatches every configured value found in a reply of q, and replaces the
+ * tables of its lookup values. */
 static void query_dispatch_reply(ubus_query_t *q, struct blob_attr *msg) {
-  for (size_t i = 0; i < q->values_num; i++)
-    reply_walk(q, &q->values[i], msg, dispatch_leaf, NULL);
+  for (size_t i = 0; i < q->values_num; i++) {
+    ubus_value_t *v = &q->values[i];
+
+    if (v->name == NULL) {
+      reply_walk(q, v, msg, dispatch_leaf, NULL);
+      continue;
+    }
+    if (msg == NULL)
+      continue;
+    names_collect_t c = {0};
+    reply_walk(q, v, msg, collect_name, &c);
+    names_free(v->names, v->names_num);
+    v->names = c.names;
+    v->names_num = c.num;
+  }
 }
 
 static void query_free(ubus_query_t *q) {
@@ -420,6 +538,14 @@ static int value_config(ubus_query_t *q, oconfig_item_t *ci) {
   char err[128];
   int status = 0;
 
+  if (ci->values_num > 0) {
+    /* <Value NAME>: a lookup. */
+    status = cf_util_get_string(ci, &v.name);
+    if (status != 0)
+      ERROR("ubus plugin: query \"%s\": <Value> takes one name at most",
+            q->name);
+  }
+
   for (int i = 0; i < ci->children_num && status == 0; i++) {
     oconfig_item_t *child = ci->children + i;
 
@@ -431,6 +557,8 @@ static int value_config(ubus_query_t *q, oconfig_item_t *ci) {
       status = cf_util_get_string(child, &v.type_instance);
     else if (strcasecmp("PluginInstance", child->key) == 0)
       status = cf_util_get_string(child, &v.plugin_instance);
+    else if (strcasecmp("Map", child->key) == 0)
+      status = cf_util_get_string(child, &v.map);
     else {
       ERROR("ubus plugin: query \"%s\": unknown option \"%s\" in <Value>",
             q->name, child->key);
@@ -442,7 +570,15 @@ static int value_config(ubus_query_t *q, oconfig_item_t *ci) {
     ERROR("ubus plugin: query \"%s\": <Value> needs a Path", q->name);
     status = -1;
   }
-  if (status == 0 && v.type == NULL) {
+  if (status == 0 && v.name != NULL &&
+      (v.type != NULL || v.type_instance != NULL || v.plugin_instance != NULL ||
+       v.map != NULL)) {
+    ERROR("ubus plugin: query \"%s\": <Value \"%s\"> is a lookup: it takes "
+          "only a Path, and is not dispatched",
+          q->name, v.name);
+    status = -1;
+  }
+  if (status == 0 && v.name == NULL && v.type == NULL) {
     ERROR("ubus plugin: query \"%s\": <Value> \"%s\" needs a Type", q->name,
           v.path);
     status = -1;
@@ -450,6 +586,18 @@ static int value_config(ubus_query_t *q, oconfig_item_t *ci) {
   if (status == 0 && path_parse(&v, v.path, err, sizeof(err)) != 0) {
     ERROR("ubus plugin: query \"%s\": invalid Path \"%s\": %s", q->name, v.path,
           err);
+    status = -1;
+  }
+  if (status == 0 && v.name != NULL && value_wildcards(&v) == 0) {
+    ERROR("ubus plugin: query \"%s\": <Value \"%s\">: the Path needs a \"*\" "
+          "for the keys to look up",
+          q->name, v.name);
+    status = -1;
+  }
+  if (status == 0 && v.map != NULL && value_wildcards(&v) == 0) {
+    ERROR("ubus plugin: query \"%s\": <Value> \"%s\": Map needs a \"*\" in "
+          "the Path, whose key it replaces",
+          q->name, v.path);
     status = -1;
   }
 
@@ -579,9 +727,62 @@ static int ubus_plugin_config(oconfig_item_t *ci) {
 
 /* Checks what needs collectd's type database and global interval, which the
  * config callback cannot see yet. Returns 0 or -1. */
+/* The lookup value Map "query[.value]" refers to: the named value of that
+ * query, or its only one. Query names may contain dots, so the whole string
+ * is tried as a query name first. */
+static const ubus_value_t *map_resolve(const char *map) {
+  for (int pass = 0; pass < 2; pass++) {
+    char *qname = strdup(map);
+    if (qname == NULL)
+      return NULL;
+    char *vname = NULL;
+    if (pass == 1) {
+      vname = strrchr(qname, '.');
+      if (vname == NULL) {
+        sfree(qname);
+        return NULL;
+      }
+      *vname++ = '\0';
+    }
+
+    const ubus_value_t *found = NULL;
+    size_t lookups = 0;
+    for (size_t i = 0; i < queries_num; i++) {
+      const ubus_query_t *q = queries[i];
+      if (strcmp(q->name, qname) != 0)
+        continue;
+      for (size_t j = 0; j < q->values_num; j++) {
+        const ubus_value_t *v = &q->values[j];
+        if (v->name == NULL)
+          continue;
+        if (vname == NULL || strcmp(v->name, vname) == 0) {
+          found = v;
+          lookups++;
+        }
+      }
+    }
+    sfree(qname);
+    if (lookups == 1)
+      return found;
+  }
+  return NULL;
+}
+
 static int query_init(ubus_query_t *q) {
   for (size_t i = 0; i < q->values_num; i++) {
     ubus_value_t *v = &q->values[i];
+
+    if (v->name != NULL)
+      continue;
+    if (v->map != NULL) {
+      v->mapped = map_resolve(v->map);
+      if (v->mapped == NULL) {
+        ERROR("ubus plugin: query \"%s\": Map \"%s\" names no query with "
+              "exactly one <Value NAME> lookup (use \"query.name\")",
+              q->name, v->map);
+        return -1;
+      }
+    }
     const data_set_t *ds = plugin_get_ds(v->type);
 
     if (ds == NULL) {

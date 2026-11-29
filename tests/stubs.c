@@ -39,10 +39,10 @@ static data_source_t ds_counter[] = {{"value", DS_TYPE_COUNTER, 0, NAN}};
 static data_source_t ds_octets[] = {{"rx", DS_TYPE_DERIVE, 0, NAN},
                                     {"tx", DS_TYPE_DERIVE, 0, NAN}};
 static data_set_t stub_types[] = {
-    {"gauge", 1, ds_gauge},     {"memory", 1, ds_gauge},
-    {"uptime", 1, ds_gauge},    {"percent", 1, ds_gauge},
-    {"derive", 1, ds_derive},   {"counter", 1, ds_counter},
-    {"if_octets", 2, ds_octets}};
+    {"gauge", 1, ds_gauge},      {"memory", 1, ds_gauge},
+    {"uptime", 1, ds_gauge},     {"percent", 1, ds_gauge},
+    {"derive", 1, ds_derive},    {"counter", 1, ds_counter},
+    {"if_octets", 2, ds_octets}, {"signal_power", 1, ds_gauge}};
 
 const data_set_t *plugin_get_ds(const char *name) {
   for (size_t i = 0; i < sizeof(stub_types) / sizeof(stub_types[0]); i++)

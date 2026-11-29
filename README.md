@@ -141,6 +141,43 @@ Values are dispatched as
 `aa_bb_…`). Two values of one query that would always get the same name are
 a configuration error.
 
+### Names instead of MAC addresses (`Map`)
+
+A key can be replaced by a name another ubus call gives for it. A lookup is
+a `<Value NAME>` with only a `Path`: it is not dispatched; each reply of its
+query refills a table from the key its `*` matched to the string found
+there. A value with `Map "query"` (or `"query.NAME"`) replaces the key its
+last `*` matched with that name; keys without a name stay as they are.
+Keys are compared ignoring case.
+
+```apache
+<Query "names">
+  Object "luci-rpc"
+  Method "getHostHints"
+  Interval 60
+  <Value name>
+    Path "*.name"
+  </Value>
+</Query>
+<Query "usteer-sta">
+  Object "usteer"
+  Method "connected_clients"
+  <Value>
+    Path "*.*.signal"
+    Type "signal_power"
+    Map "names"
+  </Value>
+</Query>
+```
+
+gives `usteer-sta-hostapd.phy1-ap0-phone-1.lan` instead of
+`usteer-sta-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01`. In UCI: `list lookup
+'*.name name'` on the lookup query and `option map 'names'` on the query
+whose values use it. The name is cleaned like any instance (`Living Room TV`
+becomes `Living_Room_TV`). Until the first lookup reply, and for keys
+without a name, the key stays; when a name changes, the series name changes
+with it.
+
 ## Examples
 
 Ready-made configurations, as UCI (`.uci`) and as `collectd.conf` blocks

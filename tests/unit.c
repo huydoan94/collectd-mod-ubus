@@ -16,10 +16,12 @@ typedef struct {
 } walk_record_t;
 
 static void walk_record(const ubus_query_t *q, const ubus_value_t *v,
-                        const char *key, struct blob_attr *leaf, void *ctx) {
+                        const char *key, const char *last,
+                        struct blob_attr *leaf, void *ctx) {
   walk_record_t *r = ctx;
   (void)q;
   (void)v;
+  (void)last;
   if (r->num >= 256)
     return;
   sstrncpy(r->keys[r->num], key != NULL ? key : "", DATA_MAX_NAME_LEN);
@@ -511,6 +513,146 @@ static void walk_several_wildcards(void) {
   blob_buf_free(&b);
 }
 
+/* getHostHints-style lookup reply: names for some MACs (upper case). */
+static void build_hints(struct blob_buf *b) {
+  blob_buf_init(b, 0);
+  void *t = blobmsg_open_table(b, "AA:BB:CC:DD:EE:01");
+  blobmsg_add_string(b, "name", "phone-1.lan");
+  blobmsg_close_table(b, t);
+  t = blobmsg_open_table(b, "AA:BB:CC:DD:EE:02");
+  void *a = blobmsg_open_array(b, "ipaddrs");
+  blobmsg_add_string(b, NULL, "192.0.2.2");
+  blobmsg_close_array(b, a);
+  blobmsg_close_table(b, t);
+  t = blobmsg_open_table(b, "AA:BB:CC:DD:EE:03");
+  blobmsg_add_string(b, "name", "");
+  blobmsg_close_table(b, t);
+  t = blobmsg_open_table(b, "AA:BB:CC:DD:EE:04");
+  blobmsg_add_u32(b, "name", 4);
+  blobmsg_close_table(b, t);
+  t = blobmsg_open_table(b, "AA:BB:CC:DD:EE:05");
+  blobmsg_add_string(b, "name", "Living Room TV");
+  blobmsg_close_table(b, t);
+}
+
+static void lookup_table(void) {
+  ubus_value_t lv[1];
+  ubus_query_t names = {.name = "names", .values = lv};
+  struct blob_buf b = {0};
+
+  memset(lv, 0, sizeof(lv));
+  EXPECT(path_parse(&lv[0], "*.name", NULL, 0) == 0);
+  lv[0].name = strdup("name");
+  names.values_num = 1;
+
+  build_hints(&b);
+  stub_reset();
+  query_dispatch_reply(&names, b.head);
+  EXPECT(stub_dispatches_num == 0); /* lookups are not dispatched */
+  EXPECT(lv[0].names_num == 2);
+  EXPECT(lookup_name(&lv[0], "aa:bb:cc:dd:ee:01") != NULL &&
+         strcmp(lookup_name(&lv[0], "aa:bb:cc:dd:ee:01"), "phone-1.lan") == 0);
+  EXPECT(lookup_name(&lv[0], "aa:bb:cc:dd:ee:02") == NULL); /* no name */
+  EXPECT(lookup_name(&lv[0], "aa:bb:cc:dd:ee:03") == NULL); /* empty */
+  EXPECT(lookup_name(&lv[0], "aa:bb:cc:dd:ee:04") == NULL); /* not text */
+
+  /* A failed call keeps the table; a new reply replaces it. */
+  query_dispatch_reply(&names, NULL);
+  EXPECT(lv[0].names_num == 2);
+  blob_buf_init(&b, 0);
+  query_dispatch_reply(&names, b.head);
+  EXPECT(lv[0].names_num == 0);
+
+  value_free(&lv[0]);
+  blob_buf_free(&b);
+}
+
+static void map_replaces_last_key(void) {
+  ubus_value_t lv[1], dv[4];
+  ubus_query_t names = {.name = "names", .values = lv};
+  ubus_query_t sta = {.name = "usteer-sta", .values = dv};
+  struct blob_buf b = {0};
+
+  memset(lv, 0, sizeof(lv));
+  EXPECT(path_parse(&lv[0], "*.name", NULL, 0) == 0);
+  lv[0].name = strdup("name");
+  names.values_num = 1;
+  build_hints(&b);
+  query_dispatch_reply(&names, b.head);
+
+  /* usteer-style reply with lower-case MACs. */
+  blob_buf_init(&b, 0);
+  void *ap = blobmsg_open_table(&b, "hostapd.phy1-ap0");
+  void *t = blobmsg_open_table(&b, "aa:bb:cc:dd:ee:01");
+  blobmsg_add_u32(&b, "signal", (uint32_t)-61);
+  blobmsg_close_table(&b, t);
+  t = blobmsg_open_table(&b, "aa:bb:cc:dd:ee:02");
+  blobmsg_add_u32(&b, "signal", (uint32_t)-70);
+  blobmsg_close_table(&b, t);
+  t = blobmsg_open_table(&b, "aa:bb:cc:dd:ee:05");
+  blobmsg_add_u32(&b, "signal", (uint32_t)-50);
+  blobmsg_close_table(&b, t);
+  blobmsg_close_table(&b, ap);
+
+  add_value(&sta, "*.*.signal", "signal_power", "signal");
+  sta.values[0].mapped = &lv[0];
+  stub_reset();
+  query_dispatch_reply(&sta, b.head);
+  EXPECT(stub_dispatches_num == 3);
+  if (stub_dispatches_num == 3) {
+    EXPECT(strcmp(stub_dispatches[0].plugin_instance,
+                  "usteer-sta-hostapd.phy1-ap0-phone-1.lan") == 0);
+    EXPECT(stub_dispatches[0].gauge == -61);
+    /* No name: the MAC stays. */
+    EXPECT(strcmp(stub_dispatches[1].plugin_instance,
+                  "usteer-sta-hostapd.phy1-ap0-aa_bb_cc_dd_ee_02") == 0);
+    /* Names are cleaned like every instance. */
+    EXPECT(strcmp(stub_dispatches[2].plugin_instance,
+                  "usteer-sta-hostapd.phy1-ap0-Living_Room_TV") == 0);
+  }
+  query_values_clear(&sta);
+
+  /* One "*": the whole key is replaced. */
+  blob_buf_init(&b, 0);
+  t = blobmsg_open_table(&b, "AA:BB:CC:DD:EE:01");
+  blobmsg_add_u32(&b, "rx", 5);
+  blobmsg_close_table(&b, t);
+  add_value(&sta, "*.rx", "derive", NULL);
+  sta.values[0].mapped = &lv[0];
+  stub_reset();
+  query_dispatch_reply(&sta, b.head);
+  EXPECT(stub_dispatches_num == 1 && strcmp(stub_dispatches[0].plugin_instance,
+                                            "usteer-sta-phone-1.lan") == 0);
+  query_values_clear(&sta);
+
+  value_free(&lv[0]);
+  blob_buf_free(&b);
+}
+
+static void map_resolution(void) {
+  ubus_value_t lv[2];
+  ubus_query_t q1 = {.name = "names", .values = lv};
+  ubus_query_t *list[1] = {&q1};
+  ubus_query_t **saved = queries;
+  size_t saved_num = queries_num;
+
+  memset(lv, 0, sizeof(lv));
+  lv[0].name = "name";
+  lv[1].name = "ip";
+  q1.values_num = 1;
+  queries = list;
+  queries_num = 1;
+  EXPECT(map_resolve("names") == &lv[0]);
+  EXPECT(map_resolve("names.name") == &lv[0]);
+  EXPECT(map_resolve("names.ip") == NULL);
+  EXPECT(map_resolve("other") == NULL);
+  q1.values_num = 2; /* two lookups: the bare query name is ambiguous */
+  EXPECT(map_resolve("names") == NULL);
+  EXPECT(map_resolve("names.ip") == &lv[1]);
+  queries = saved;
+  queries_num = saved_num;
+}
+
 /* Reply shapes a service may send after an update, or by mistake: random
  * trees of tables, arrays and leaves of every blobmsg type, with keys that
  * collide with path syntax, read through random paths. Run under
@@ -684,6 +826,9 @@ int main(void) {
   dup_detect();
   dispatch_reply();
   dispatch_counter_skips_negative();
+  lookup_table();
+  map_replaces_last_key();
+  map_resolution();
   fuzz_replies();
   if (unit_failures) {
     fprintf(stderr, "unit: %d failure(s)\n", unit_failures);

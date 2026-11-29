@@ -312,6 +312,43 @@ case_ubusd_frozen() {
 	alive
 }
 
+# Map: a lookup query's names replace the MAC its "*" matched.
+case_map() {
+	json names.json '{"AA:BB:CC:DD:EE:01": {"name": "phone-1.lan"}, "AA:BB:CC:DD:EE:02": {"ipaddrs": ["192.0.2.2"]}}'
+	json reply.json '{"hostapd.phy1-ap0": {"aa:bb:cc:dd:ee:01": {"signal": -61}, "aa:bb:cc:dd:ee:02": {"signal": -70}}}'
+	start_ubusd
+	start_object names names "$dir/names.json"
+	start_object test usteer "$dir/reply.json"
+	write_conf '  <Query "names">
+    Object "names"
+    Method "get"
+    <Value name>
+      Path "*.name"
+    </Value>
+  </Query>
+  <Query "sta">
+    Object "usteer"
+    Method "get"
+    <Value>
+      Path "*.*.signal"
+      Type "signal_power"
+      Map "names"
+    </Value>
+  </Query>'
+	start_collectd
+	wait_for 10 '[ "$(csv_last sta-hostapd.phy1-ap0-phone-1.lan signal_power-signal)" = "-61.000000" ]' ||
+		fail "no series named by the lookup: $(ls "$dir/csv/it" 2>/dev/null | tr '\n' ' ')"
+	[ "$(csv_last sta-hostapd.phy1-ap0-aa_bb_cc_dd_ee_02 signal_power-signal)" = "-70.000000" ] ||
+		fail "client without a name lost its MAC series"
+	[ ! -d "$dir/csv/it/ubus-names" ] || fail "lookup values were dispatched"
+	# A renamed host: the next lookup reply names the series anew.
+	json names.json '{"AA:BB:CC:DD:EE:01": {"name": "phone-2.lan"}}'
+	wait_for 10 '[ -n "$(csv_last sta-hostapd.phy1-ap0-phone-2.lan signal_power-signal)" ]' ||
+		fail "rename not picked up"
+	[ "$(grep -c '\[error\]' "$dir/collectd.log")" = 0 ] || fail "errors logged"
+	alive
+}
+
 case_object_missing() {
 	json reply.json "$system_json"
 	start_ubusd
@@ -515,6 +552,24 @@ $q
   </Query>" 'Value'
 	bad "$q
     <Value>
+      Path \"*.x\"
+      Type \"gauge\"
+      Map \"nosuchquery\"
+    </Value>
+  </Query>" 'Map "nosuchquery"'
+	bad "$q
+    <Value n>
+      Path \"*.name\"
+      Type \"gauge\"
+    </Value>
+  </Query>" 'is a lookup'
+	bad "$q
+    <Value n>
+      Path \"name\"
+    </Value>
+  </Query>" 'needs a "\*"'
+	bad "$q
+    <Value>
       Path \"x\"
       Type \"gauge\"
     </Value>
@@ -532,7 +587,7 @@ $q
   </Query>" 'Colour'
 }
 
-all="basic args brackets object_missing object_restart ubusd_restart ubusd_late timeout slow_no_hammer reply_changes object_flapping ubusd_killed_mid_call ubusd_frozen bad_config"
+all="basic args brackets map object_missing object_restart ubusd_restart ubusd_late timeout slow_no_hammer reply_changes object_flapping ubusd_killed_mid_call ubusd_frozen bad_config"
 [ ! -x "$tree/collectd" ] || [ ! -f "$tree/.libs/ubus.so" ] && {
 	echo "integration: CANNOT TEST: build with tools/host-collectd.sh first"
 	exit 1
