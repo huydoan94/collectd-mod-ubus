@@ -30,6 +30,16 @@ static void walk_record(const ubus_query_t *q, const ubus_value_t *v,
   r->num++;
 }
 
+/* Calls cb for every leaf v's path matches in msg: v walked alone. */
+static void reply_walk(const ubus_query_t *q, ubus_value_t *v,
+                       struct blob_attr *msg, walk_cb cb, void *ctx) {
+  walk_part_t part = {.wildcards = value_wildcards(v)};
+
+  EXPECT(tree_add(&part.tree, v) == 0);
+  part_walk(q, &part, msg, cb, ctx);
+  tree_free(&part.tree);
+}
+
 /* Walks path over the reply in b and records the matches. */
 static walk_record_t walk(struct blob_buf *b, const char *path) {
   ubus_query_t q = {.name = "test"};
@@ -49,7 +59,7 @@ static void walk_deep_wildcards(void) {
 
   blob_buf_init(&b, 0);
   for (int i = 0; i < 17; i++) {
-    char key[4];
+    char key[16];
     snprintf(key, sizeof(key), "k%d", i);
     t[i] = blobmsg_open_table(&b, key);
     strcat(path, i > 0 ? ".*" : "*");
@@ -327,6 +337,7 @@ static void add_value(ubus_query_t *q, const char *path, const char *type,
 }
 
 static void query_values_clear(ubus_query_t *q) {
+  query_parts_free(q);
   for (size_t i = 0; i < q->values_num; i++) {
     ubus_value_t *v = &q->values[i];
     v->path = v->type = v->type_instance = NULL;
@@ -396,19 +407,20 @@ static void dispatch_reply(void) {
 
   stub_reset();
   query_dispatch_reply(&q, b.head);
+  /* Values come in reply order: uptime, then memory. */
   EXPECT(stub_dispatches_num == 3);
   if (stub_dispatches_num == 3) {
     stub_dispatch_t *d = stub_dispatches;
-    EXPECT(strcmp(d[0].plugin, "ubus") == 0);
-    EXPECT(strcmp(d[0].plugin_instance, "system") == 0);
-    EXPECT(strcmp(d[0].type, "memory") == 0);
-    EXPECT(strcmp(d[0].type_instance, "free") == 0);
-    EXPECT(d[0].gauge == 400000.0);
-    EXPECT(strcmp(d[1].type_instance, "available") == 0);
-    EXPECT(d[1].gauge == 600000.0);
-    EXPECT(strcmp(d[2].type, "uptime") == 0);
-    EXPECT(strcmp(d[2].type_instance, "") == 0);
-    EXPECT(d[2].gauge == 1234.0);
+    EXPECT(strcmp(d[0].type, "uptime") == 0);
+    EXPECT(strcmp(d[0].type_instance, "") == 0);
+    EXPECT(d[0].gauge == 1234.0);
+    EXPECT(strcmp(d[1].plugin, "ubus") == 0);
+    EXPECT(strcmp(d[1].plugin_instance, "system") == 0);
+    EXPECT(strcmp(d[1].type, "memory") == 0);
+    EXPECT(strcmp(d[1].type_instance, "free") == 0);
+    EXPECT(d[1].gauge == 400000.0);
+    EXPECT(strcmp(d[2].type_instance, "available") == 0);
+    EXPECT(d[2].gauge == 600000.0);
   }
   query_values_clear(&q);
   blob_buf_free(&b);
@@ -589,6 +601,7 @@ static void lookup_table(void) {
   query_dispatch_reply(&names, b.head);
   EXPECT(lv[0].names_num == 0);
 
+  query_parts_free(&names);
   value_free(&lv[0]);
   blob_buf_free(&b);
 }
@@ -628,6 +641,7 @@ static void lookup_table_many(void) {
   EXPECT(lookup_name(&lv[0], "aa:bb:ff") == NULL);
   EXPECT(lookup_name(&lv[0], "") == NULL);
   EXPECT(lookup_name(&lv[0], "zz") == NULL);
+  query_parts_free(&names);
   value_free(&lv[0]);
   blob_buf_free(&b);
 }
@@ -732,6 +746,7 @@ static void marks_rename_marked_key(void) {
   EXPECT(dispatched("sta-hostapd.phy1-ap0-phone-1.lan-0", -55));
   query_values_clear(&sta);
 
+  query_parts_free(&names);
   value_free(&lv[0]);
   blob_buf_free(&b);
 }
@@ -761,6 +776,8 @@ static void marks_two_wildcards(void) {
   EXPECT(dispatched("sta-5g-aa_bb_cc_dd_ee_02", -70));
   query_values_clear(&sta);
 
+  query_parts_free(&names);
+  query_parts_free(&aps);
   value_free(&lv[0]);
   value_free(&av[0]);
   blob_buf_free(&b);
@@ -790,6 +807,7 @@ static int build_from(ubus_query_t *q, const char *root, const char **leaves,
 }
 
 static void build_clear(ubus_query_t *q) {
+  query_parts_free(q);
   for (size_t i = 0; i < q->values_num; i++)
     value_free(&q->values[i]);
   q->values_num = 0;
@@ -1005,6 +1023,7 @@ static void shared_reply_dispatches_all(void) {
 
   query_values_clear(&sta);
   query_values_clear(&lm);
+  query_parts_free(&names);
   value_free(&nv[0]);
   blob_buf_free(&b);
 }
@@ -1113,6 +1132,41 @@ static void fuzz_path(char *out, size_t size) {
   }
 }
 
+static int dispatch_compare(const void *a, const void *b) {
+  const stub_dispatch_t *x = a, *y = b;
+  int c = strcmp(x->plugin_instance, y->plugin_instance);
+  if (c == 0)
+    c = strcmp(x->type, y->type);
+  if (c == 0)
+    c = strcmp(x->type_instance, y->type_instance);
+  if (c == 0)
+    c = memcmp(&x->derive, &y->derive, sizeof(x->derive));
+  if (c == 0)
+    c = memcmp(&x->gauge, &y->gauge, sizeof(x->gauge));
+  return c;
+}
+
+/* The walk tree must dispatch exactly what walking each value alone does,
+ * in any order. */
+static void tree_equals_single_walks(ubus_query_t *q, struct blob_attr *msg) {
+  static stub_dispatch_t tree[STUB_MAX];
+
+  stub_reset();
+  query_dispatch_reply(q, msg);
+  int n = stub_dispatches_num;
+  memcpy(tree, stub_dispatches, sizeof(tree));
+  stub_reset();
+  for (size_t i = 0; i < q->values_num; i++)
+    reply_walk(q, &q->values[i], msg, dispatch_leaf, NULL);
+  EXPECT(stub_dispatches_num == n);
+  if (stub_dispatches_num != n || n >= STUB_MAX)
+    return;
+  qsort(tree, (size_t)n, sizeof(*tree), dispatch_compare);
+  qsort(stub_dispatches, (size_t)n, sizeof(*tree), dispatch_compare);
+  for (int i = 0; i < n; i++)
+    EXPECT(dispatch_compare(&tree[i], &stub_dispatches[i]) == 0);
+}
+
 static void fuzz_replies(void) {
   const char *types[] = {"gauge", "derive", "counter", "absolute"};
   long matched = 0, dispatched = 0, wildcard_matches = 0;
@@ -1143,6 +1197,7 @@ static void fuzz_replies(void) {
       q.values_num++;
     }
 
+    tree_equals_single_walks(&q, b.head);
     stub_reset();
     query_dispatch_reply(&q, b.head);
     dispatched += stub_dispatches_num;

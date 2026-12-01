@@ -71,6 +71,27 @@ typedef struct ubus_value_s {
   const struct ubus_value_s **marks;
 } ubus_value_t;
 
+/* A node of a query's walk tree: one path step, shared by the values whose
+ * paths start with the same steps, so a reply is walked once for all of
+ * them. */
+typedef struct walk_node_s {
+  const ubus_path_step_t *step; /* NULL at the root */
+  long as_index; /* a key step's array index, -1 if not all digits */
+  struct walk_node_s *children;
+  size_t children_num;
+  ubus_value_t **ends; /* the values whose path ends with this step */
+  size_t ends_num;
+} walk_node_t;
+
+/* A run of values walked together. A lookup is a part of its own, so that,
+ * in config order, a value sees the table its lookup had when its part
+ * starts. */
+typedef struct {
+  walk_node_t tree;
+  ubus_value_t *lookup; /* the lookup value of this part, or NULL */
+  size_t wildcards;     /* the most "*" of any path in the tree */
+} walk_part_t;
+
 /* One configured <Query>: a method call and the values taken from its
  * reply. */
 typedef struct {
@@ -82,6 +103,8 @@ typedef struct {
   cdtime_t interval;    /* 0: collectd's global interval */
   ubus_value_t *values;
   size_t values_num;
+  walk_part_t *parts; /* the values as walk trees, built on first use */
+  size_t parts_num;
 } ubus_query_t;
 
 /* One ubus call made for every query asking the same: same Object, Method,
@@ -200,96 +223,214 @@ static long index_parse(const char *key) {
   return index;
 }
 
-/* Matches step depth of v's path against the children in data/len of a
- * container of blobmsg type container (BLOBMSG_TYPE_TABLE or _ARRAY). A key
- * step matches a table key, or an array element when the key is all
- * digits; an index step matches an array element only. */
-static void walk_level(const ubus_query_t *q, const ubus_value_t *v, void *data,
-                       size_t len, int container, size_t depth,
-                       const char **keys, size_t keys_num, walk_cb cb,
-                       void *ctx) {
+static bool step_equal(const ubus_path_step_t *a, const ubus_path_step_t *b) {
+  if (a->kind != b->kind)
+    return false;
+  return a->kind == UBUS_PATH_INDEX ? a->index == b->index
+                                    : strcmp(a->key, b->key) == 0;
+}
+
+static void tree_free(walk_node_t *node) {
+  for (size_t i = 0; i < node->children_num; i++)
+    tree_free(&node->children[i]);
+  sfree(node->children);
+  sfree(node->ends);
+  node->children_num = 0;
+  node->ends_num = 0;
+}
+
+/* Adds v's path to the tree under node. Returns 0, or -1 when out of
+ * memory. */
+static int tree_add(walk_node_t *node, ubus_value_t *v) {
   const ubus_path_t *path = &v->steps;
-  const ubus_path_step_t *step = &path->steps[depth];
+
+  for (size_t i = 0; i < path->steps_num; i++) {
+    const ubus_path_step_t *step = &path->steps[i];
+    walk_node_t *next = NULL;
+
+    for (size_t j = 0; j < node->children_num && next == NULL; j++) {
+      walk_node_t *child = &node->children[j];
+      if (step_equal(child->step, step))
+        next = child;
+    }
+    if (next == NULL) {
+      walk_node_t *children =
+          realloc(node->children, (node->children_num + 1) * sizeof(*children));
+      if (children == NULL)
+        return -1;
+      node->children = children;
+      next = &children[node->children_num++];
+      *next = (walk_node_t){.step = step,
+                            .as_index = step->kind == UBUS_PATH_KEY
+                                            ? index_parse(step->key)
+                                            : -1};
+    }
+    node = next;
+  }
+  ubus_value_t **ends =
+      realloc(node->ends, (node->ends_num + 1) * sizeof(*ends));
+  if (ends == NULL)
+    return -1;
+  node->ends = ends;
+  node->ends[node->ends_num++] = v;
+  return 0;
+}
+
+/* Whether child number index (key child_key in a table) of a container
+ * matches the step of node. A key step matches a table key, or an array
+ * element when the key is all digits; an index step matches an array
+ * element only. */
+static bool node_matches(const walk_node_t *node, bool is_array, long index,
+                         const char *child_key) {
+  const ubus_path_step_t *step = node->step;
+
+  switch (step->kind) {
+  case UBUS_PATH_ANY:
+    return true;
+  case UBUS_PATH_INDEX:
+    return is_array && step->index == index;
+  default:
+    return is_array ? node->as_index == index
+                    : strcmp(child_key, step->key) == 0;
+  }
+}
+
+/* Matches the children of node against the children in data/len of a
+ * container of blobmsg type container (BLOBMSG_TYPE_TABLE or _ARRAY). A
+ * step other than "*" takes the first child it matches only. keys holds
+ * the keys the "*" steps matched so far. */
+static void walk_tree(const ubus_query_t *q, const walk_node_t *node,
+                      void *data, size_t len, int container, const char **keys,
+                      size_t keys_num, walk_cb cb, void *ctx) {
   bool is_array = container == BLOBMSG_TYPE_ARRAY;
-  bool last = depth + 1 == path->steps_num;
-  bool wildcard = step->kind == UBUS_PATH_ANY;
-  long wanted = -1;
-  bool named = !is_array;
+  bool done_stack[32];
+  bool *done = done_stack;
+  size_t open = 0; /* steps other than "*" still to match */
+  bool any = false;
   struct blob_attr *child;
   size_t rem = len;
   long index = 0;
   char index_key[24];
 
-  if (is_array && !wildcard)
-    wanted =
-        step->kind == UBUS_PATH_INDEX ? step->index : index_parse(step->key);
-  if (is_array && !wildcard && wanted < 0)
-    return;
-  if (!is_array && step->kind == UBUS_PATH_INDEX)
-    return;
+  for (size_t i = 0; i < node->children_num; i++) {
+    const walk_node_t *next = &node->children[i];
+    if (next->step->kind == UBUS_PATH_ANY)
+      any = true;
+    else
+      open++;
+  }
+  if (node->children_num > STATIC_ARRAY_SIZE(done_stack)) {
+    done = calloc(node->children_num, sizeof(*done));
+    if (done == NULL)
+      return;
+  } else {
+    memset(done, 0, sizeof(done_stack));
+  }
 
   __blob_for_each_attr(child, data, rem) {
     const char *child_key;
 
-    if (!blobmsg_check_attr(child, named))
-      return;
+    if (!any && open == 0)
+      break;
+    if (!blobmsg_check_attr(child, !is_array))
+      break;
     if (is_array) {
       snprintf(index_key, sizeof(index_key), "%ld", index);
       child_key = index_key;
     } else {
       child_key = blobmsg_name(child);
     }
-    index++;
 
-    if (!wildcard &&
-        (is_array ? index - 1 != wanted : strcmp(child_key, step->key) != 0))
-      continue;
+    for (size_t i = 0; i < node->children_num; i++) {
+      const walk_node_t *next = &node->children[i];
+      bool wildcard = next->step->kind == UBUS_PATH_ANY;
 
-    /* index_key lives in this frame, so it stays valid while deeper
-     * levels and the callback use it. */
-    size_t matched = keys_num;
-    if (wildcard)
-      keys[matched++] = child_key;
-    if (last) {
-      bool wanted_leaf = v->name != NULL
-                             ? blobmsg_type(child) == BLOBMSG_TYPE_STRING
-                             : attr_is_number(child);
-      if (wanted_leaf) {
-        cb(q, v, keys, matched, child, ctx);
-      } else {
-        DEBUG("ubus plugin: query \"%s\": \"%s\" is not a %s", q->name, v->path,
-              v->name != NULL ? "string" : "number");
+      if (done[i] || !node_matches(next, is_array, index, child_key))
+        continue;
+      if (!wildcard) {
+        done[i] = true;
+        open--;
       }
-    } else if (attr_is_container(child)) {
-      walk_level(q, v, blobmsg_data(child), blobmsg_data_len(child),
-                 blobmsg_type(child), depth + 1, keys, matched, cb, ctx);
+      /* index_key lives in this frame, so it stays valid while deeper
+       * levels and the callback use it. */
+      size_t matched = keys_num;
+      if (wildcard)
+        keys[matched++] = child_key;
+      for (size_t j = 0; j < next->ends_num; j++) {
+        const ubus_value_t *v = next->ends[j];
+        bool wanted_leaf = v->name != NULL
+                               ? blobmsg_type(child) == BLOBMSG_TYPE_STRING
+                               : attr_is_number(child);
+        if (wanted_leaf) {
+          cb(q, v, keys, matched, child, ctx);
+        } else {
+          DEBUG("ubus plugin: query \"%s\": \"%s\" is not a %s", q->name,
+                v->path, v->name != NULL ? "string" : "number");
+        }
+      }
+      if (next->children_num > 0 && attr_is_container(child))
+        walk_tree(q, next, blobmsg_data(child), blobmsg_data_len(child),
+                  blobmsg_type(child), keys, matched, cb, ctx);
     }
-    if (!wildcard)
-      return;
+    index++;
   }
+  if (done != done_stack)
+    free(done);
 }
 
-/* Calls cb for every numeric leaf v's path matches in a ubus reply (a table
- * of named attributes). */
-static void reply_walk(const ubus_query_t *q, const ubus_value_t *v,
-                       struct blob_attr *msg, walk_cb cb, void *ctx) {
-  const ubus_path_t *path = &v->steps;
-
+/* Calls cb for every leaf the paths in part match in a ubus reply (a table
+ * of named attributes): numbers, or strings for a lookup. */
+static void part_walk(const ubus_query_t *q, const walk_part_t *part,
+                      struct blob_attr *msg, walk_cb cb, void *ctx) {
   /* The keys matched so far; on the stack for any usual path. */
   const char *stack[16];
   const char **keys = stack;
 
-  if (msg == NULL || path->steps_num == 0)
+  if (msg == NULL)
     return;
-  if (path->wildcards >= STATIC_ARRAY_SIZE(stack)) {
-    keys = calloc(path->wildcards, sizeof(*keys));
+  if (part->wildcards >= STATIC_ARRAY_SIZE(stack)) {
+    keys = calloc(part->wildcards, sizeof(*keys));
     if (keys == NULL)
       return;
   }
-  walk_level(q, v, blob_data(msg), blob_len(msg), BLOBMSG_TYPE_TABLE, 0, keys,
-             0, cb, ctx);
+  walk_tree(q, &part->tree, blob_data(msg), blob_len(msg), BLOBMSG_TYPE_TABLE,
+            keys, 0, cb, ctx);
   if (keys != stack)
     free(keys);
+}
+
+static void query_parts_free(ubus_query_t *q) {
+  for (size_t i = 0; i < q->parts_num; i++) {
+    walk_part_t *part = &q->parts[i];
+    tree_free(&part->tree);
+  }
+  sfree(q->parts);
+  q->parts_num = 0;
+}
+
+/* Builds q's walk parts: each lookup alone, runs of other values
+ * together, in config order. Returns 0, or -1 when out of memory. */
+static int query_parts_build(ubus_query_t *q) {
+  query_parts_free(q);
+  for (size_t i = 0; i < q->values_num; i++) {
+    ubus_value_t *v = &q->values[i];
+    walk_part_t *part = q->parts_num > 0 ? &q->parts[q->parts_num - 1] : NULL;
+
+    if (part == NULL || part->lookup != NULL || v->name != NULL) {
+      walk_part_t *parts =
+          realloc(q->parts, (q->parts_num + 1) * sizeof(*parts));
+      if (parts == NULL)
+        return -1;
+      q->parts = parts;
+      part = &parts[q->parts_num++];
+      *part = (walk_part_t){.lookup = v->name != NULL ? v : NULL};
+    }
+    if (tree_add(&part->tree, v) != 0)
+      return -1;
+    if (value_wildcards(v) > part->wildcards)
+      part->wildcards = value_wildcards(v);
+  }
+  return 0;
 }
 
 /* Converts a numeric leaf for a data source of ds_type. Returns -1 when the
@@ -581,17 +722,22 @@ static void collect_name(const ubus_query_t *q, const ubus_value_t *v,
 /* Dispatches every configured value found in a reply of q, and replaces the
  * tables of its lookup values. */
 static void query_dispatch_reply(ubus_query_t *q, struct blob_attr *msg) {
-  for (size_t i = 0; i < q->values_num; i++) {
-    ubus_value_t *v = &q->values[i];
+  if (q->parts == NULL && query_parts_build(q) != 0) {
+    query_parts_free(q);
+    return;
+  }
+  for (size_t i = 0; i < q->parts_num; i++) {
+    const walk_part_t *part = &q->parts[i];
+    ubus_value_t *v = part->lookup;
 
-    if (v->name == NULL) {
-      reply_walk(q, v, msg, dispatch_leaf, NULL);
+    if (v == NULL) {
+      part_walk(q, part, msg, dispatch_leaf, NULL);
       continue;
     }
     if (msg == NULL)
       continue;
     names_collect_t c = {0};
-    reply_walk(q, v, msg, collect_name, &c);
+    part_walk(q, part, msg, collect_name, &c);
     if (c.num > 1)
       qsort(c.names, c.num, sizeof(*c.names), name_compare);
     names_free(v->names, v->names_num);
@@ -603,6 +749,7 @@ static void query_dispatch_reply(ubus_query_t *q, struct blob_attr *msg) {
 static void query_free(ubus_query_t *q) {
   if (q == NULL)
     return;
+  query_parts_free(q);
   for (size_t i = 0; i < q->values_num; i++)
     value_free(&q->values[i]);
   sfree(q->values);
@@ -970,6 +1117,10 @@ static int query_init(ubus_query_t *q) {
     v->ds_type = ds->ds->type;
   }
 
+  if (query_parts_build(q) != 0) {
+    ERROR("ubus plugin: out of memory");
+    return -1;
+  }
   if (q->interval == 0)
     q->interval = plugin_get_interval();
   if (MS_TO_CDTIME_T(conf_timeout_ms) >= q->interval) {

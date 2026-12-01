@@ -12,9 +12,14 @@
   functions with no ubus or collectd side effects, so `tests/unit.c` can
   `#include "../src/ubus.c"` and drive them with synthetic blobmsg replies;
   `tests/unit_path.c` covers the path syntax and its error messages.
-- The walk records the key each `*` matched; at dispatch, keys whose `*`
-  carries a mark are replaced with the name the lookup (`<Value NAME>`,
-  resolved at init to `ubus_value_t.marks`) holds for them.
+- Each query's values form walk trees at init (`walk_part_t`): paths with
+  the same first steps share nodes, so a reply is walked once per query,
+  in reply order; a lookup is a part of its own, so tables change in config
+  order. The walk records the key each `*` matched; at dispatch, keys whose
+  `*` carries a mark are replaced with the name the lookup (`<Value NAME>`,
+  resolved at init to `ubus_value_t.marks`, a table sorted for binary
+  search) holds for them. Identifier parts other than the keys are made
+  once at init (`value_names_set()`).
 - Side effects: one shared `ubus_context` guarded by one mutex. Queries with
   the same Object, Method, Args and interval form one `ubus_call_t` at
   init: one collectd read callback per call, and its reply is read by every
