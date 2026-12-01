@@ -13,8 +13,10 @@ maintainer's.
   queries with bracket paths read an emulated usteer `connected_clients`
   that returns a reply captured on a real router. Several `*` per path
   (keys joined with `-`) added the same day.
-- Map (key → name from another call, 2026-11-29): unit and integration
-  tests; on the x86/64 VM by UCI with emulated usteer and getHostHints.
+- Names from another call (2026-11-29 as `Map`; 2026-12-01 replaced by
+  marks `*{query.lookup}` in the path, with a query `Path` and shared
+  calls): unit and integration tests (shared calls counted with `ubus
+  monitor`); on the x86/64 VM by UCI with emulated usteer and getHostHints.
 - Real hardware: an aarch64 filogic 25.12 router collects
   `network.device status` with a `*` path, and a second one collects
   usteer `connected_clients` with `*.*` paths (signal, BTM capability and

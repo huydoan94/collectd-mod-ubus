@@ -77,7 +77,9 @@ selects keys, indexes and `*`: `@["hostapd.phy1-ap0"][*].signal`,
 filters (`[@.x > 1]`) and unions (`[a,b]`) are not: such a path is an error,
 logged with what is wrong and where, and that query is ignored. Quoted keys
 take jsonfilter's escapes (`\"`, `\\`, `\n`, `\x41`, `\u00e9`, …) and up to
-127 bytes. In UCI a path cannot contain spaces.
+127 bytes. In UCI a path cannot contain spaces. A `{` after a `*` starts a
+mark (see [Names instead of MAC addresses](#names-instead-of-mac-addresses-marks));
+a key containing `{` goes in brackets (`["a{b"]`).
 
 Only numbers are collected (booleans as 0 or 1). Strings, tables, missing
 fields and values that do not fit the type are skipped.
@@ -96,8 +98,9 @@ config ubus_query 'system'      # the section name is the query name
 	option method 'info'         # required
 	option args '{"name":"eth0"}'  # optional JSON object sent with the call
 	option interval '30'         # seconds, default: collectd's interval
-	list value 'memory.free memory'
-	list value 'uptime uptime'
+	option path 'memory'         # optional: the start of every path below
+	list value 'free memory'     # = memory.free
+	list value 'available memory'
 ```
 
 Each `value` is `<path> <type> [<type_instance> [<plugin_instance>]]`:
@@ -108,6 +111,9 @@ Each `value` is `<path> <type> [<type_instance> [<plugin_instance>]]`:
 | type | a type from collectd's `types.db` with one value: `gauge`, `derive` (counters, turned into rates), `memory`, `uptime`, `percent`, `bytes`, `signal_power`, … |
 | type_instance | default: the last key of the path that is not `*`, or empty when that key equals the type |
 | plugin_instance | default: the query name; for each `*` in the path, `-<matched key>` is appended |
+
+`list lookup '<path> <name>'` adds a lookup (see below). With `option path`,
+every `value` and `lookup` path continues it.
 
 ## collectd.conf reference
 
@@ -122,8 +128,9 @@ LoadPlugin ubus
     Method "status"
     Args "{\"name\":\"eth0\"}"
     Interval 30
+    Path "statistics"            # optional: the start of every value's path
     <Value>
-      Path "statistics.rx_bytes"
+      Path "rx_bytes"            # = statistics.rx_bytes
       Type "derive"
       TypeInstance "rx_bytes"
       # PluginInstance "lan"
@@ -141,21 +148,32 @@ Values are dispatched as
 `aa_bb_…`). Two values of one query that would always get the same name are
 a configuration error.
 
-### Names instead of MAC addresses (`Map`)
+### A common start for every path (query `Path`)
 
-A key can be replaced by a name another ubus call gives for it. A lookup is
-a `<Value NAME>` with only a `Path`: it is not dispatched; each reply of its
-query refills a table from the key its `*` matched to the string found
-there. A value with `Map "QUERY.NAME"` replaces the key its last `*`
-matched with the name from that table; keys without a name stay as they
-are. Keys are compared ignoring case.
+A `Path` directly inside `<Query>` is the start of every value path in that
+query. Each value's `Path` continues it, after a dot, or directly when it
+starts with `[`; a value without `Path` is the query's path itself. The
+names are those the whole path gives, so moving a common start into the
+query changes no series name. Only the query's `Path` may start with `@` or
+`$`.
 
-`Map` always names both the query and the lookup, even when the query has
-only one; the reference is split at its last dot, so lookup names cannot
-contain a dot. A query can hold several lookups from the same reply, each
-used by its own name (`Map "names.name"`, `Map "names.ip"` with
-`<Value ip>` and `Path "*.ipaddrs[0]"`). A reference to a query or lookup
-that does not exist is an error naming both, and that query is ignored.
+### Names instead of MAC addresses (marks)
+
+A key a `*` matched can be replaced by a name another ubus call gives for
+it. A lookup is a `<Value NAME>` with only a `Path`, which needs exactly
+one `*`: it is not dispatched; each reply of its query refills a table from
+the key its `*` matched to the string found there. A mark `{QUERY.NAME}`
+right after a `*` in a value's path replaces the key that `*` matched with
+the name from that table; keys without a name stay as they are. Keys are
+compared ignoring case.
+
+The mark always names both the query and the lookup; it is split at its
+last dot, so lookup names cannot contain a dot. A path can carry several
+marks, each on its own `*` (`*{aps.band}.*{names.name}.signal`). A query can
+hold several lookups from the same reply (`<Value name>` with `Path
+"*.name"`, `<Value ip>` with `Path "*.ipaddrs[0]"`). A mark naming a query
+or lookup that does not exist, or placed after anything but `*`, is an
+error, and that query is ignored.
 
 ```apache
 <Query "names">
@@ -169,21 +187,34 @@ that does not exist is an error naming both, and that query is ignored.
 <Query "usteer-sta">
   Object "usteer"
   Method "connected_clients"
+  Path "*.*{names.name}"
   <Value>
-    Path "*.*.signal"
+    Path "signal"
     Type "signal_power"
-    Map "names.name"
   </Value>
 </Query>
 ```
 
 gives `usteer-sta-hostapd.phy1-ap0-phone-1.lan` instead of
 `usteer-sta-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01`. In UCI: `list lookup
-'*.name name'` on the lookup query and `option map 'names.name'` on the
-query whose values use it (UCI applies it to every value of that query). The name is cleaned like any instance (`Living Room TV`
-becomes `Living_Room_TV`). Until the first lookup reply, and for keys
-without a name, the key stays; when a name changes, the series name changes
-with it.
+'*.name name'` on the lookup query, and the mark inside the paths of the
+other (`option path '*.*{names.name}'`). The name is cleaned like any
+instance (`Living Room TV` becomes `Living_Room_TV`). Until the first
+lookup reply, and for keys without a name, the key stays; when a name
+changes, the series name changes with it.
+
+The mark may be on any `*`, not only the last: `*.*{names.name}.measurements[*].rssi`
+names usteer's link measurements by client (`…-phone-1.lan-0`).
+
+### Shared calls
+
+Queries with the same `Object`, `Method`, `Args` and interval share one
+call: the method is called once per interval, and each of them reads the
+reply with its own paths and names. Two queries on `usteer
+connected_clients` (client values and link measurements, say) cost one
+call, and keep their own series names. The log says so at start (`queries
+"usteer-sta", "usteer-lm" share one call of usteer connected_clients`);
+while a shared call fails or is slow, one warning names all its queries.
 
 ## Examples
 

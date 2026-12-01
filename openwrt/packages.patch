@@ -19,10 +19,10 @@ index daae23a..b53491d 100644
  $(eval $(call BuildPlugin,uptime,uptime status input,uptime,))
  $(eval $(call BuildPlugin,users,user logged in status input,users,))
 diff --git a/utils/collectd/files/collectd.init b/utils/collectd/files/collectd.init
-index 1de251c..4e60a76 100644
+index 1de251c..0bb6b88 100644
 --- a/utils/collectd/files/collectd.init
 +++ b/utils/collectd/files/collectd.init
-@@ -461,6 +461,104 @@ process_generic() {
+@@ -461,6 +461,111 @@ process_generic() {
  	}
  }
  
@@ -31,7 +31,8 @@ index 1de251c..4e60a76 100644
 +	printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
 +}
 +
-+# One "list value '<path> <type> [<type_instance> [<plugin_instance>]]'".
++# One "list value '<path> <type> [<type_instance> [<plugin_instance>]]'";
++# the path is below the query's "option path", if it has one.
 +process_ubus_value() {
 +	local path type type_instance plugin_instance
 +
@@ -48,14 +49,13 @@ index 1de251c..4e60a76 100644
 +	printf "\\t\\t<Value>\n" >> "$COLLECTD_CONF"
 +	printf "\\t\\t\\tPath %s\n" "$(ubus_quote "$path")" >> "$COLLECTD_CONF"
 +	printf "\\t\\t\\tType %s\n" "$(ubus_quote "$type")" >> "$COLLECTD_CONF"
-+	[ -z "$ubus_map" ] || printf "\\t\\t\\tMap %s\n" "$(ubus_quote "$ubus_map")" >> "$COLLECTD_CONF"
 +	[ -z "$type_instance" ] || printf "\\t\\t\\tTypeInstance %s\n" "$(ubus_quote "$type_instance")" >> "$COLLECTD_CONF"
 +	[ -z "$plugin_instance" ] || printf "\\t\\t\\tPluginInstance %s\n" "$(ubus_quote "$plugin_instance")" >> "$COLLECTD_CONF"
 +	printf "\\t\\t</Value>\n" >> "$COLLECTD_CONF"
 +}
 +
-+# One "list lookup '<path> <name>'": a table of names other queries use with
-+# "option map".
++# One "list lookup '<path> <name>'": a table of names that marks such as
++# '*{query.name}' in other paths use to rename keys.
 +process_ubus_lookup() {
 +	local path name
 +
@@ -77,7 +77,7 @@ index 1de251c..4e60a76 100644
 +process_ubus_query() {
 +	local cfg="$1"
 +
-+	local enable name object method interval args ubus_map
++	local enable name object method interval args path map
 +
 +	config_get_bool enable "$cfg" enable 1
 +	[ "$enable" = "1" ] || return 0
@@ -87,6 +87,11 @@ index 1de251c..4e60a76 100644
 +	config_get method "$cfg" method
 +	[ -n "$object" ] && [ -n "$method" ] || {
 +		$LOG notice "ubus_query $cfg: object and method are required; ignored"
++		return 0
++	}
++	config_get map "$cfg" map
++	[ -z "$map" ] || {
++		$LOG err "ubus_query $cfg: option map was removed; mark the \"*\" in the path instead, for example list value '*.*{$map}.signal signal_power'; query ignored"
 +		return 0
 +	}
 +
@@ -100,7 +105,9 @@ index 1de251c..4e60a76 100644
 +	config_get args "$cfg" args
 +	[ -z "$args" ] || printf "\\t\\tArgs %s\n" "$(ubus_quote "$args")" >> "$COLLECTD_CONF"
 +
-+	config_get ubus_map "$cfg" map
++	config_get path "$cfg" path
++	[ -z "$path" ] || printf "\\t\\tPath %s\n" "$(ubus_quote "$path")" >> "$COLLECTD_CONF"
++
 +	config_list_foreach "$cfg" value process_ubus_value
 +	config_list_foreach "$cfg" lookup process_ubus_lookup
 +	printf "\\t</Query>\n" >> "$COLLECTD_CONF"
@@ -127,7 +134,7 @@ index 1de251c..4e60a76 100644
  process_plugins() {
  	local cfg="$1"
  
-@@ -505,6 +603,10 @@ process_plugins() {
+@@ -505,6 +610,10 @@ process_plugins() {
  			CONFIG_STRING=""
  			process_mqtt
  			;;
@@ -139,10 +146,10 @@ index 1de251c..4e60a76 100644
  			CONFIG_STRING=""
  			process_generic "$cfg" "\\t" "/usr/share/collectd/plugin/$cfg.json"
 diff --git a/utils/collectd/files/collectd.uci b/utils/collectd/files/collectd.uci
-index b7db1a2..2e79261 100644
+index b7db1a2..5577b26 100644
 --- a/utils/collectd/files/collectd.uci
 +++ b/utils/collectd/files/collectd.uci
-@@ -203,6 +203,32 @@ config globals 'globals'
+@@ -203,6 +203,33 @@ config globals 'globals'
  #	list  Device 'ubi0'
  #	option IgnoreSelected '0'
  
@@ -169,8 +176,9 @@ index b7db1a2..2e79261 100644
 +#	option object 'network.device'
 +#	option method 'status'
 +#	option args '{"name":"eth0"}'
-+#	list value 'statistics.rx_bytes derive rx_bytes'
-+#	list value 'statistics.tx_bytes derive tx_bytes'
++#	option path 'statistics'
++#	list value 'rx_bytes derive rx_bytes'
++#	list value 'tx_bytes derive tx_bytes'
 +
  #config plugin 'unixsock'
  #	option enable '0'

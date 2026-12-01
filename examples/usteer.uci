@@ -9,12 +9,14 @@ config plugin 'ubus'
 config ubus_query 'usteer'
 	option object 'usteer'
 	option method 'connected_clients'
-	list value '*.*.signal signal_power'
-	list value '*.*.roam-state-machine.kick-count gauge'
-	list value '*.*.bss-transition-response.status-code gauge btm_status'
+	option path '*.*'
+	list value 'signal signal_power'
+	list value 'roam-state-machine.kick-count gauge'
+	list value 'bss-transition-response.status-code gauge btm_status'
 
 # Host names instead of MAC addresses (needs LuCI's luci-rpc): uncomment,
-# and add "option map 'names.name'" to the query 'usteer' above.
+# and mark the client "*" of the query 'usteer' above:
+# option path '*.*{names.name}'.
 #config ubus_query 'names'
 #	option object 'luci-rpc'
 #	option method 'getHostHints'

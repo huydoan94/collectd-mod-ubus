@@ -118,7 +118,7 @@
  #	SocketGroup "collectd"
 --- a/src/collectd.conf.pod
 +++ b/src/collectd.conf.pod
-@@ -10043,6 +10043,121 @@ matched.
+@@ -10043,6 +10043,150 @@ matched.
  
  =back
  
@@ -182,6 +182,19 @@
 +
 +How often to call the method. Default: the global interval.
 +
++=item B<Path> I<Path>
++
++The start of every value's path in this query (see B<Path> below): each
++value's B<Path> continues it, after a dot, or directly when it starts with
++C<[>. A value without B<Path> is this path itself. Names are those of the
++whole path. Default: none, each value gives its whole path.
++
++  Path "*.*{names.name}"
++  <Value>
++    Path "signal"
++    Type "signal_power"
++  </Value>
++
 +=item E<lt>B<Value>E<gt>
 +
 +One field of the reply. At least one is required.
@@ -199,7 +212,16 @@
 +level, and the matched key is appended to the plugin instance
 +(C<radio-phy0>). With several B<*>, every matched key is appended, in path
 +order (C<usteer-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01> for C<*.*.signal>).
-+Strings, tables and missing fields are skipped. Required.
++Strings, tables and missing fields are skipped. Required unless the query
++has a B<Path>; then it may not start with C<@> or C<$>.
++
++A mark B<{>I<Query>B<.>I<Name>B<}> right after a B<*> replaces the key that
++B<*> matched with a name from the lookup I<Name> of query I<Query>, compared
++ignoring case; keys without a name stay. Example:
++C<*.*{names.name}.signal> names each client by its host name. Several B<*>
++can carry marks. The reference is split at its last dot. A B<{> ends a key
++like a dot; a key containing one is written in brackets (C<["a{b"]>), and a
++mark after anything but B<*> is an error.
 +
 +=item B<Type> I<Type>
 +
@@ -216,26 +238,33 @@
 +
 +Default: the query name.
 +
-+=item B<Map> I<Query>B<.>I<Name>
++=back
 +
-+Replaces the key the last B<*> of B<Path> matched with a name, compared
-+ignoring case; keys without a name stay. The names come from the lookup
-+I<Name> of query I<Query>: a B<E<lt>Value> I<Name>B<E<gt>> block with only
-+a B<Path>, which is not dispatched; each reply of its query refills a table
-+from the key its B<*> matched to the string found there. Both parts are
-+always given; the reference is split at its last dot, and lookup names
-+cannot contain one. Example: C<Map "names.name">, MAC addresses replaced by
-+host names from C<luci-rpc getHostHints>.
++=item E<lt>B<Value> I<Name>E<gt>
++
++A lookup: a table of names for marks, refilled from each reply. It takes
++only a B<Path> with exactly one B<*> and no marks, and is not dispatched;
++the table maps the key the B<*> matched to the string found there. Lookup
++names cannot contain a dot. Example: host names from
++C<luci-rpc getHostHints>:
++
++  <Query "names">
++    Object "luci-rpc"
++    Method "getHostHints"
++    <Value name>
++      Path "*.name"
++    </Value>
++  </Query>
 +
 +=back
 +
 +=back
 +
-+=back
-+
-+Characters other than letters, digits, C<.>, C<_> and C<-> in instances are
-+replaced with C<_>. Two values of one query that would always get the same
-+name are a configuration error.
++Queries with the same B<Object>, B<Method>, B<Args> and interval share one
++call: the method is called once per interval and every one of them reads the
++reply. Characters other than letters, digits, C<.>, C<_> and C<-> in
++instances are replaced with C<_>. Two values of one query that would always
++get the same name are a configuration error.
 +
  =head2 Plugin C<unixsock>
  
