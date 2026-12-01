@@ -630,25 +630,33 @@ static void map_replaces_last_key(void) {
 }
 
 static void map_resolution(void) {
-  ubus_value_t lv[2];
+  ubus_value_t lv[2], dv[1];
   ubus_query_t q1 = {.name = "names", .values = lv};
-  ubus_query_t *list[1] = {&q1};
+  ubus_query_t q2 = {.name = "net.lan", .values = dv}; /* a dot in the name */
+  ubus_query_t *list[2] = {&q1, &q2};
   ubus_query_t **saved = queries;
   size_t saved_num = queries_num;
 
   memset(lv, 0, sizeof(lv));
+  memset(dv, 0, sizeof(dv));
   lv[0].name = "name";
   lv[1].name = "ip";
-  q1.values_num = 1;
+  dv[0].name = "host";
+  q1.values_num = 2;
+  q2.values_num = 1;
   queries = list;
-  queries_num = 1;
-  EXPECT(map_resolve("names") == &lv[0]);
+  queries_num = 2;
+  /* Always "query.lookup", split at the last dot; nothing is guessed. */
   EXPECT(map_resolve("names.name") == &lv[0]);
-  EXPECT(map_resolve("names.ip") == NULL);
-  EXPECT(map_resolve("other") == NULL);
-  q1.values_num = 2; /* two lookups: the bare query name is ambiguous */
-  EXPECT(map_resolve("names") == NULL);
   EXPECT(map_resolve("names.ip") == &lv[1]);
+  EXPECT(map_resolve("net.lan.host") == &dv[0]);
+  EXPECT(map_resolve("names") == NULL);
+  EXPECT(map_resolve("names.") == NULL);
+  EXPECT(map_resolve(".name") == NULL);
+  EXPECT(map_resolve("names.mac") == NULL);
+  EXPECT(map_resolve("other.name") == NULL);
+  q1.values_num = 1; /* one lookup: still no shortcut */
+  EXPECT(map_resolve("names") == NULL);
   queries = saved;
   queries_num = saved_num;
 }

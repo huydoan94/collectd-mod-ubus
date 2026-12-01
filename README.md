@@ -146,9 +146,16 @@ a configuration error.
 A key can be replaced by a name another ubus call gives for it. A lookup is
 a `<Value NAME>` with only a `Path`: it is not dispatched; each reply of its
 query refills a table from the key its `*` matched to the string found
-there. A value with `Map "query"` (or `"query.NAME"`) replaces the key its
-last `*` matched with that name; keys without a name stay as they are.
-Keys are compared ignoring case.
+there. A value with `Map "QUERY.NAME"` replaces the key its last `*`
+matched with the name from that table; keys without a name stay as they
+are. Keys are compared ignoring case.
+
+`Map` always names both the query and the lookup, even when the query has
+only one; the reference is split at its last dot, so lookup names cannot
+contain a dot. A query can hold several lookups from the same reply, each
+used by its own name (`Map "names.name"`, `Map "names.ip"` with
+`<Value ip>` and `Path "*.ipaddrs[0]"`). A reference to a query or lookup
+that does not exist is an error naming both, and that query is ignored.
 
 ```apache
 <Query "names">
@@ -165,15 +172,15 @@ Keys are compared ignoring case.
   <Value>
     Path "*.*.signal"
     Type "signal_power"
-    Map "names"
+    Map "names.name"
   </Value>
 </Query>
 ```
 
 gives `usteer-sta-hostapd.phy1-ap0-phone-1.lan` instead of
 `usteer-sta-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01`. In UCI: `list lookup
-'*.name name'` on the lookup query and `option map 'names'` on the query
-whose values use it. The name is cleaned like any instance (`Living Room TV`
+'*.name name'` on the lookup query and `option map 'names.name'` on the
+query whose values use it (UCI applies it to every value of that query). The name is cleaned like any instance (`Living Room TV`
 becomes `Living_Room_TV`). Until the first lookup reply, and for keys
 without a name, the key stays; when a name changes, the series name changes
 with it.

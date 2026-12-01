@@ -332,13 +332,13 @@ case_map() {
     <Value>
       Path "*.*.signal"
       Type "signal_power"
-      Map "names"
+      Map "names.name"
     </Value>
   </Query>'
 	start_collectd
 	wait_for 10 '[ "$(csv_last sta-hostapd.phy1-ap0-phone-1.lan signal_power-signal)" = "-61.000000" ]' ||
 		fail "no series named by the lookup: $(ls "$dir/csv/it" 2>/dev/null | tr '\n' ' ')"
-	[ "$(csv_last sta-hostapd.phy1-ap0-aa_bb_cc_dd_ee_02 signal_power-signal)" = "-70.000000" ] ||
+	wait_for 10 '[ "$(csv_last sta-hostapd.phy1-ap0-aa_bb_cc_dd_ee_02 signal_power-signal)" = "-70.000000" ]' ||
 		fail "client without a name lost its MAC series"
 	[ ! -d "$dir/csv/it/ubus-names" ] || fail "lookup values were dispatched"
 	# A renamed host: the next lookup reply names the series anew.
@@ -556,7 +556,19 @@ $q
       Type \"gauge\"
       Map \"nosuchquery\"
     </Value>
-  </Query>" 'Map "nosuchquery"'
+  </Query>" 'Map "nosuchquery": write it as "query.lookup"'
+	bad "$q
+    <Value>
+      Path \"*.x\"
+      Type \"gauge\"
+      Map \"nosuch.name\"
+    </Value>
+  </Query>" 'Map "nosuch.name": no query "nosuch" with a lookup <Value name>'
+	bad "$q
+    <Value \"a.b\">
+      Path \"*.name\"
+    </Value>
+  </Query>" 'lookup name "a.b" must not contain a dot'
 	bad "$q
     <Value n>
       Path \"*.name\"

@@ -2,7 +2,9 @@
 
 Status: chosen by the user (2026-11-29): "replace A FIELD that is mac
 address with name lookup from other ubus query"; config syntax theirs
-(`<Value name>` lookup, `Map "names"`).
+(`<Value name>` lookup, `Map "names"`); the reference was then made
+explicit, `Map "names.name"` always (user, 2026-12-01: "Make it consistent.
+No assumption").
 
 ## Why
 
@@ -17,10 +19,12 @@ names in that place, taken from another ubus call such as
   dispatched; each reply of its query replaces its table, key matched by
   the `*` (joined with `-` for several) → the string at the path. Non-string
   and empty leaves are skipped. A failed call keeps the table.
-- `Map "query"` or `Map "query.NAME"` on a value (whose path needs a `*`):
-  the key its last `*` matched is replaced by the table's name for it,
-  compared ignoring case; no name → the key stays. Resolved at init; an
-  unknown or ambiguous reference makes the query an error (ignored).
+- `Map "query.lookup"` on a value (whose path needs a `*`): the key its
+  last `*` matched is replaced by the table's name for it, compared ignoring
+  case; no name → the key stays. Always both parts, split at the last dot;
+  lookup names may not contain a dot. A reference without a dot is a config
+  error; one to a missing query or lookup is an error at init. Either way
+  that query is ignored.
 - Names are cleaned like every instance (`[A-Za-z0-9._-]`, else `_`).
 - Accepted consequences (user's choice over an info series joined in
   Grafana): series name changes when a host's name changes; until the first

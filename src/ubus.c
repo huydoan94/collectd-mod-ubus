@@ -60,7 +60,7 @@ typedef struct ubus_value_s {
   char *name;            /* lookup values only */
   ubus_name_t *names;    /* lookup values: the table from the last reply */
   size_t names_num;
-  char *map;                         /* Map "query[.value]" as configured */
+  char *map;                         /* Map "query.lookup" as configured */
   const struct ubus_value_s *mapped; /* resolved at init */
 } ubus_value_t;
 
@@ -532,6 +532,18 @@ static void query_free(ubus_query_t *q) {
   sfree(q);
 }
 
+/* Splits a Map reference "query.lookup" at its last dot (lookup names
+ * contain no dot). Returns false unless both parts are non-empty. */
+static bool map_split(const char *map, size_t *query_len, const char **lookup) {
+  const char *dot = strrchr(map, '.');
+
+  if (dot == NULL || dot == map || dot[1] == '\0')
+    return false;
+  *query_len = (size_t)(dot - map);
+  *lookup = dot + 1;
+  return true;
+}
+
 /* Parses a <Value> block into a new value of q. Returns 0 or -1. */
 static int value_config(ubus_query_t *q, oconfig_item_t *ci) {
   ubus_value_t v = {0};
@@ -541,9 +553,16 @@ static int value_config(ubus_query_t *q, oconfig_item_t *ci) {
   if (ci->values_num > 0) {
     /* <Value NAME>: a lookup. */
     status = cf_util_get_string(ci, &v.name);
-    if (status != 0)
-      ERROR("ubus plugin: query \"%s\": <Value> takes one name at most",
+    if (status != 0) {
+      ERROR("ubus plugin: query \"%s\": a lookup <Value> takes one name, "
+            "for example <Value \"name\">",
             q->name);
+    } else if (v.name[0] == '\0' || strchr(v.name, '.') != NULL) {
+      ERROR("ubus plugin: query \"%s\": lookup name \"%s\" must not contain "
+            "a dot or be empty (Map refers to it as \"%s.%s\")",
+            q->name, v.name, q->name, v.name);
+      status = -1;
+    }
   }
 
   for (int i = 0; i < ci->children_num && status == 0; i++) {
@@ -592,6 +611,15 @@ static int value_config(ubus_query_t *q, oconfig_item_t *ci) {
     ERROR("ubus plugin: query \"%s\": <Value \"%s\">: the Path needs a \"*\" "
           "for the keys to look up",
           q->name, v.name);
+    status = -1;
+  }
+  size_t map_query_len;
+  const char *map_lookup;
+  if (status == 0 && v.map != NULL &&
+      !map_split(v.map, &map_query_len, &map_lookup)) {
+    ERROR("ubus plugin: query \"%s\": Map \"%s\": write it as "
+          "\"query.lookup\", for example \"names.name\"",
+          q->name, v.map);
     status = -1;
   }
   if (status == 0 && v.map != NULL && value_wildcards(&v) == 0) {
@@ -727,43 +755,22 @@ static int ubus_plugin_config(oconfig_item_t *ci) {
 
 /* Checks what needs collectd's type database and global interval, which the
  * config callback cannot see yet. Returns 0 or -1. */
-/* The lookup value Map "query[.value]" refers to: the named value of that
- * query, or its only one. Query names may contain dots, so the whole string
- * is tried as a query name first. */
+/* The lookup value a Map "query.lookup" refers to, or NULL. */
 static const ubus_value_t *map_resolve(const char *map) {
-  for (int pass = 0; pass < 2; pass++) {
-    char *qname = strdup(map);
-    if (qname == NULL)
-      return NULL;
-    char *vname = NULL;
-    if (pass == 1) {
-      vname = strrchr(qname, '.');
-      if (vname == NULL) {
-        sfree(qname);
-        return NULL;
-      }
-      *vname++ = '\0';
-    }
+  size_t query_len;
+  const char *lookup;
 
-    const ubus_value_t *found = NULL;
-    size_t lookups = 0;
-    for (size_t i = 0; i < queries_num; i++) {
-      const ubus_query_t *q = queries[i];
-      if (strcmp(q->name, qname) != 0)
-        continue;
-      for (size_t j = 0; j < q->values_num; j++) {
-        const ubus_value_t *v = &q->values[j];
-        if (v->name == NULL)
-          continue;
-        if (vname == NULL || strcmp(v->name, vname) == 0) {
-          found = v;
-          lookups++;
-        }
-      }
+  if (!map_split(map, &query_len, &lookup))
+    return NULL;
+  for (size_t i = 0; i < queries_num; i++) {
+    const ubus_query_t *q = queries[i];
+    if (strlen(q->name) != query_len || strncmp(q->name, map, query_len) != 0)
+      continue;
+    for (size_t j = 0; j < q->values_num; j++) {
+      const ubus_value_t *v = &q->values[j];
+      if (v->name != NULL && strcmp(v->name, lookup) == 0)
+        return v;
     }
-    sfree(qname);
-    if (lookups == 1)
-      return found;
   }
   return NULL;
 }
@@ -777,9 +784,12 @@ static int query_init(ubus_query_t *q) {
     if (v->map != NULL) {
       v->mapped = map_resolve(v->map);
       if (v->mapped == NULL) {
-        ERROR("ubus plugin: query \"%s\": Map \"%s\" names no query with "
-              "exactly one <Value NAME> lookup (use \"query.name\")",
-              q->name, v->map);
+        size_t query_len = 0;
+        const char *lookup = "";
+        map_split(v->map, &query_len, &lookup);
+        ERROR("ubus plugin: query \"%s\": Map \"%s\": no query \"%.*s\" "
+              "with a lookup <Value %s>",
+              q->name, v->map, (int)query_len, v->map, lookup);
         return -1;
       }
     }

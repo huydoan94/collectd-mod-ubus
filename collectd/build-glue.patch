@@ -118,7 +118,7 @@
  #	SocketGroup "collectd"
 --- a/src/collectd.conf.pod
 +++ b/src/collectd.conf.pod
-@@ -10043,6 +10043,119 @@ matched.
+@@ -10043,6 +10043,121 @@ matched.
  
  =back
  
@@ -216,14 +216,16 @@
 +
 +Default: the query name.
 +
-+=item B<Map> I<Query>[B<.>I<Name>]
++=item B<Map> I<Query>B<.>I<Name>
 +
 +Replaces the key the last B<*> of B<Path> matched with a name, compared
 +ignoring case; keys without a name stay. The names come from the lookup
-+value of query I<Query>: a B<E<lt>Value> I<Name>B<E<gt>> block with only a
-+B<Path>, which is not dispatched; each reply of its query refills a table
-+from the key its B<*> matched to the string found there. Example: MAC
-+addresses replaced by host names from C<luci-rpc getHostHints>.
++I<Name> of query I<Query>: a B<E<lt>Value> I<Name>B<E<gt>> block with only
++a B<Path>, which is not dispatched; each reply of its query refills a table
++from the key its B<*> matched to the string found there. Both parts are
++always given; the reference is split at its last dot, and lookup names
++cannot contain one. Example: C<Map "names.name">, MAC addresses replaced by
++host names from C<luci-rpc getHostHints>.
 +
 +=back
 +

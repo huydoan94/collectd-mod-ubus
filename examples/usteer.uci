@@ -14,7 +14,7 @@ config ubus_query 'usteer'
 	list value '*.*.bss-transition-response.status-code gauge btm_status'
 
 # Host names instead of MAC addresses (needs LuCI's luci-rpc): uncomment,
-# and add "option map 'names'" to the query 'usteer' above.
+# and add "option map 'names.name'" to the query 'usteer' above.
 #config ubus_query 'names'
 #	option object 'luci-rpc'
 #	option method 'getHostHints'
