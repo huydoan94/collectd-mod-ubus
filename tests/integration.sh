@@ -233,7 +233,8 @@ case_reply_changes() {
 		sleep 1.5
 		alive
 	done
-	[ "$(ls -d "$dir"/csv/it/ubus-test-phy* | wc -l)" -ge 500 ] || fail "wide reply not read"
+	wait_for 10 '[ "$(ls -d "$dir"/csv/it/ubus-test-phy* | wc -l)" -ge 500 ]' ||
+		fail "wide reply not read"
 	json reply.json "$system_json"
 	resumed test gauge-free || fail "values did not resume"
 	[ "$(csv_last test gauge-free)" = "4096.000000" ] || fail "free is '$(csv_last test gauge-free)'"
@@ -312,7 +313,8 @@ case_ubusd_frozen() {
 	alive
 }
 
-# Map: a lookup query's names replace the MAC its "*" matched.
+# Marks: a lookup query's names replace the MAC the marked "*" matched,
+# in a whole path and below a query Path.
 case_map() {
 	json names.json '{"AA:BB:CC:DD:EE:01": {"name": "phone-1.lan"}, "AA:BB:CC:DD:EE:02": {"ipaddrs": ["192.0.2.2"]}}'
 	json reply.json '{"hostapd.phy1-ap0": {"aa:bb:cc:dd:ee:01": {"signal": -61}, "aa:bb:cc:dd:ee:02": {"signal": -70}}}'
@@ -330,9 +332,18 @@ case_map() {
     Object "usteer"
     Method "get"
     <Value>
-      Path "*.*.signal"
+      Path "*.*{names.name}.signal"
       Type "signal_power"
-      Map "names.name"
+    </Value>
+  </Query>
+  <Query "sta2">
+    Object "usteer"
+    Method "get"
+    Interval 2
+    Path "*.*{names.name}"
+    <Value>
+      Path "signal"
+      Type "signal_power"
     </Value>
   </Query>'
 	start_collectd
@@ -340,6 +351,8 @@ case_map() {
 		fail "no series named by the lookup: $(ls "$dir/csv/it" 2>/dev/null | tr '\n' ' ')"
 	wait_for 10 '[ "$(csv_last sta-hostapd.phy1-ap0-aa_bb_cc_dd_ee_02 signal_power-signal)" = "-70.000000" ]' ||
 		fail "client without a name lost its MAC series"
+	wait_for 10 '[ "$(csv_last sta2-hostapd.phy1-ap0-phone-1.lan signal_power-signal)" = "-61.000000" ]' ||
+		fail "query Path with a mark did not name the series"
 	[ ! -d "$dir/csv/it/ubus-names" ] || fail "lookup values were dispatched"
 	# A renamed host: the next lookup reply names the series anew.
 	json names.json '{"AA:BB:CC:DD:EE:01": {"name": "phone-2.lan"}}'
@@ -554,16 +567,39 @@ $q
     <Value>
       Path \"*.x\"
       Type \"gauge\"
-      Map \"nosuchquery\"
+      Map \"names.name\"
     </Value>
-  </Query>" 'Map "nosuchquery": write it as "query.lookup"'
+  </Query>" 'unknown option "Map" in <Value>; mark the'
 	bad "$q
     <Value>
-      Path \"*.x\"
+      Path \"*{nosuch.name}.x\"
       Type \"gauge\"
-      Map \"nosuch.name\"
     </Value>
-  </Query>" 'Map "nosuch.name": no query "nosuch" with a lookup <Value name>'
+  </Query>" 'mark {nosuch.name}: no query "nosuch" with a lookup <Value name>'
+	bad "$q
+    <Value>
+      Path \"signal{names.name}\"
+      Type \"gauge\"
+    </Value>
+  </Query>" 'a mark needs a "\*" before it at offset 6'
+	bad "$q
+    <Value>
+      Path \"*{names}.x\"
+      Type \"gauge\"
+    </Value>
+  </Query>" 'mark must be "query.lookup" at offset 1'
+	bad "$q
+    Path \"*\"
+    <Value>
+      Path \"@.x\"
+      Type \"gauge\"
+    </Value>
+  </Query>" 'below the query.s Path "\*"'
+	bad "$q
+    <Value n>
+      Path \"*.*.name\"
+    </Value>
+  </Query>" 'exactly one "\*"'
 	bad "$q
     <Value \"a.b\">
       Path \"*.name\"
@@ -579,7 +615,7 @@ $q
     <Value n>
       Path \"name\"
     </Value>
-  </Query>" 'needs a "\*"'
+  </Query>" 'exactly one "\*"'
 	bad "$q
     <Value>
       Path \"x\"

@@ -16,12 +16,12 @@ typedef struct {
 } walk_record_t;
 
 static void walk_record(const ubus_query_t *q, const ubus_value_t *v,
-                        const char *key, const char *last,
+                        const char *const *keys, size_t keys_num,
                         struct blob_attr *leaf, void *ctx) {
   walk_record_t *r = ctx;
+  char joined[2 * DATA_MAX_NAME_LEN];
+  const char *key = keys_join(v, keys, keys_num, joined, sizeof(joined));
   (void)q;
-  (void)v;
-  (void)last;
   if (r->num >= 256)
     return;
   sstrncpy(r->keys[r->num], key != NULL ? key : "", DATA_MAX_NAME_LEN);
@@ -567,96 +567,267 @@ static void lookup_table(void) {
   blob_buf_free(&b);
 }
 
-static void map_replaces_last_key(void) {
-  ubus_value_t lv[1], dv[4];
-  ubus_query_t names = {.name = "names", .values = lv};
-  ubus_query_t sta = {.name = "usteer-sta", .values = dv};
+/* names: a lookup query "names" with <Value name> Path "*.name", filled
+ * from build_hints(). */
+static void names_lookup(ubus_query_t *names, ubus_value_t *lv) {
   struct blob_buf b = {0};
 
-  memset(lv, 0, sizeof(lv));
-  EXPECT(path_parse(&lv[0], "*.name", NULL, 0) == 0);
-  lv[0].name = strdup("name");
-  names.values_num = 1;
+  memset(lv, 0, sizeof(*lv));
+  EXPECT(path_parse(lv, "*.name", NULL, 0) == 0);
+  lv->name = strdup("name");
+  names->name = "names";
+  names->values = lv;
+  names->values_num = 1;
   build_hints(&b);
-  query_dispatch_reply(&names, b.head);
+  query_dispatch_reply(names, b.head);
+  blob_buf_free(&b);
+}
 
-  /* usteer-style reply with lower-case MACs. */
-  blob_buf_init(&b, 0);
-  void *ap = blobmsg_open_table(&b, "hostapd.phy1-ap0");
-  void *t = blobmsg_open_table(&b, "aa:bb:cc:dd:ee:01");
-  blobmsg_add_u32(&b, "signal", (uint32_t)-61);
-  blobmsg_close_table(&b, t);
-  t = blobmsg_open_table(&b, "aa:bb:cc:dd:ee:02");
-  blobmsg_add_u32(&b, "signal", (uint32_t)-70);
-  blobmsg_close_table(&b, t);
-  t = blobmsg_open_table(&b, "aa:bb:cc:dd:ee:05");
-  blobmsg_add_u32(&b, "signal", (uint32_t)-50);
-  blobmsg_close_table(&b, t);
-  blobmsg_close_table(&b, ap);
+/* usteer-style reply with lower-case MACs and link measurements. */
+static void build_usteer(struct blob_buf *b) {
+  blob_buf_init(b, 0);
+  void *ap = blobmsg_open_table(b, "hostapd.phy1-ap0");
+  void *t = blobmsg_open_table(b, "aa:bb:cc:dd:ee:01");
+  blobmsg_add_u32(b, "signal", (uint32_t)-61);
+  void *m = blobmsg_open_array(b, "measurements");
+  void *e = blobmsg_open_table(b, NULL);
+  blobmsg_add_u32(b, "rssi", (uint32_t)-55);
+  blobmsg_close_table(b, e);
+  blobmsg_close_array(b, m);
+  blobmsg_close_table(b, t);
+  t = blobmsg_open_table(b, "aa:bb:cc:dd:ee:02");
+  blobmsg_add_u32(b, "signal", (uint32_t)-70);
+  blobmsg_close_table(b, t);
+  t = blobmsg_open_table(b, "aa:bb:cc:dd:ee:05");
+  blobmsg_add_u32(b, "signal", (uint32_t)-50);
+  blobmsg_close_table(b, t);
+  blobmsg_close_table(b, ap);
+}
 
-  add_value(&sta, "*.*.signal", "signal_power", "signal");
-  sta.values[0].mapped = &lv[0];
+/* Builds q's queries list for mark resolution, runs value_marks_resolve()
+ * on every non-lookup value, dispatches reply and restores the list. */
+static void resolve_and_dispatch(ubus_query_t **list, size_t n, ubus_query_t *q,
+                                 struct blob_buf *b) {
+  ubus_query_t **saved = queries;
+  size_t saved_num = queries_num;
+
+  queries = list;
+  queries_num = n;
+  for (size_t i = 0; i < q->values_num; i++)
+    EXPECT(value_marks_resolve(q, &q->values[i]) == 0);
+  queries = saved;
+  queries_num = saved_num;
   stub_reset();
-  query_dispatch_reply(&sta, b.head);
+  query_dispatch_reply(q, b->head);
+}
+
+static bool dispatched(const char *plugin_instance, double gauge) {
+  for (int i = 0; i < stub_dispatches_num; i++)
+    if (strcmp(stub_dispatches[i].plugin_instance, plugin_instance) == 0 &&
+        stub_dispatches[i].gauge == gauge)
+      return true;
+  fprintf(stderr, "not dispatched: %s = %g\n", plugin_instance, gauge);
+  return false;
+}
+
+static void marks_rename_marked_key(void) {
+  ubus_value_t lv[1], dv[2];
+  ubus_query_t names = {0}, sta = {.name = "sta", .values = dv};
+  ubus_query_t *list[] = {&names, &sta};
+  struct blob_buf b = {0};
+
+  names_lookup(&names, &lv[0]);
+  build_usteer(&b);
+  add_value(&sta, "*.*{names.name}.signal", "signal_power", "signal");
+  resolve_and_dispatch(list, 2, &sta, &b);
   EXPECT(stub_dispatches_num == 3);
-  if (stub_dispatches_num == 3) {
-    EXPECT(strcmp(stub_dispatches[0].plugin_instance,
-                  "usteer-sta-hostapd.phy1-ap0-phone-1.lan") == 0);
-    EXPECT(stub_dispatches[0].gauge == -61);
-    /* No name: the MAC stays. */
-    EXPECT(strcmp(stub_dispatches[1].plugin_instance,
-                  "usteer-sta-hostapd.phy1-ap0-aa_bb_cc_dd_ee_02") == 0);
-    /* Names are cleaned like every instance. */
-    EXPECT(strcmp(stub_dispatches[2].plugin_instance,
-                  "usteer-sta-hostapd.phy1-ap0-Living_Room_TV") == 0);
-  }
+  EXPECT(dispatched("sta-hostapd.phy1-ap0-phone-1.lan", -61));
+  EXPECT(dispatched("sta-hostapd.phy1-ap0-aa_bb_cc_dd_ee_02", -70)); /* kept */
+  EXPECT(dispatched("sta-hostapd.phy1-ap0-Living_Room_TV", -50));    /* clean */
   query_values_clear(&sta);
 
-  /* One "*": the whole key is replaced. */
-  blob_buf_init(&b, 0);
-  t = blobmsg_open_table(&b, "AA:BB:CC:DD:EE:01");
-  blobmsg_add_u32(&b, "rx", 5);
-  blobmsg_close_table(&b, t);
-  add_value(&sta, "*.rx", "derive", NULL);
-  sta.values[0].mapped = &lv[0];
-  stub_reset();
-  query_dispatch_reply(&sta, b.head);
-  EXPECT(stub_dispatches_num == 1 && strcmp(stub_dispatches[0].plugin_instance,
-                                            "usteer-sta-phone-1.lan") == 0);
+  /* Without a mark nothing is renamed, even with lookups around. */
+  add_value(&sta, "*.*.signal", "signal_power", "signal");
+  resolve_and_dispatch(list, 2, &sta, &b);
+  EXPECT(dispatched("sta-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01", -61));
+  query_values_clear(&sta);
+
+  /* A mark on the first "*": its key has no name, so it stays; the second
+   * "*" is not marked and keeps the MAC. */
+  add_value(&sta, "*{names.name}.*.signal", "signal_power", "signal");
+  resolve_and_dispatch(list, 2, &sta, &b);
+  EXPECT(dispatched("sta-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01", -61));
+  query_values_clear(&sta);
+
+  /* The mark in the middle of the path, before an index "*". */
+  add_value(&sta, "*.*{names.name}.measurements[*].rssi", "signal_power",
+            "rssi");
+  resolve_and_dispatch(list, 2, &sta, &b);
+  EXPECT(stub_dispatches_num == 1);
+  EXPECT(dispatched("sta-hostapd.phy1-ap0-phone-1.lan-0", -55));
   query_values_clear(&sta);
 
   value_free(&lv[0]);
   blob_buf_free(&b);
 }
 
-static void map_resolution(void) {
-  ubus_value_t lv[2], dv[1];
+static void marks_two_wildcards(void) {
+  ubus_value_t lv[1], av[1], dv[1];
+  ubus_query_t names = {0}, aps = {.name = "aps", .values = av};
+  ubus_query_t sta = {.name = "sta", .values = dv};
+  ubus_query_t *list[] = {&names, &aps, &sta};
+  struct blob_buf b = {0};
+
+  names_lookup(&names, &lv[0]);
+  memset(av, 0, sizeof(av));
+  EXPECT(path_parse(&av[0], "*.band", NULL, 0) == 0);
+  av[0].name = strdup("band");
+  aps.values_num = 1;
+  blob_buf_init(&b, 0);
+  void *t = blobmsg_open_table(&b, "hostapd.phy1-ap0");
+  blobmsg_add_string(&b, "band", "5g");
+  blobmsg_close_table(&b, t);
+  query_dispatch_reply(&aps, b.head);
+
+  build_usteer(&b);
+  add_value(&sta, "*{aps.band}.*{names.name}.signal", "signal_power", "signal");
+  resolve_and_dispatch(list, 3, &sta, &b);
+  EXPECT(dispatched("sta-5g-phone-1.lan", -61));
+  EXPECT(dispatched("sta-5g-aa_bb_cc_dd_ee_02", -70));
+  query_values_clear(&sta);
+
+  value_free(&lv[0]);
+  value_free(&av[0]);
+  blob_buf_free(&b);
+}
+
+/* Builds q's values from a root and leaves through value_build(), the way
+ * query_config() does. leaves[i] NULL: a <Value> without Path. */
+static int build_from(ubus_query_t *q, const char *root, const char **leaves,
+                      size_t n) {
+  int status = 0;
+
+  q->root = root != NULL ? strdup(root) : NULL;
+  if (root != NULL)
+    EXPECT(ubus_path_parse(&q->root_steps, root, NULL, 0) == 0);
+  for (size_t i = 0; i < n; i++) {
+    ubus_value_t *v = &q->values[q->values_num++];
+    memset(v, 0, sizeof(*v));
+    v->path = leaves[i] != NULL ? strdup(leaves[i]) : NULL;
+    v->type = strdup("gauge");
+    v->ds_type = DS_TYPE_GAUGE;
+    if (value_build(q, v) != 0)
+      status = -1;
+  }
+  return status;
+}
+
+static void build_clear(ubus_query_t *q) {
+  for (size_t i = 0; i < q->values_num; i++)
+    value_free(&q->values[i]);
+  q->values_num = 0;
+  ubus_path_free(&q->root_steps);
+  sfree(q->root);
+}
+
+static void root_and_leaf(void) {
+  ubus_value_t dv[4];
+  ubus_query_t q = {.name = "sta", .values = dv};
+  struct blob_buf b = {0};
+
+  build_usteer(&b);
+  const char *leaves[] = {"signal", "measurements[0].rssi", NULL};
+  EXPECT(build_from(&q, "*.*", leaves, 2) == 0);
+  EXPECT(strcmp(dv[0].path, "*.*.signal") == 0);
+  EXPECT(strcmp(dv[1].path, "*.*.measurements[0].rssi") == 0);
+  stub_reset();
+  query_dispatch_reply(&q, b.head);
+  /* Same names as the whole paths give. */
+  EXPECT(dispatched("sta-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01", -61));
+  EXPECT(dispatched("sta-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01", -55));
+  EXPECT(strcmp(stub_dispatches[0].type_instance, "signal") == 0);
+  build_clear(&q);
+
+  /* A leaf starting with "[" is joined without a dot. */
+  const char *bracket[] = {"[\"signal\"]"};
+  EXPECT(build_from(&q, "*.*", bracket, 1) == 0);
+  EXPECT(strcmp(dv[0].path, "*.*[\"signal\"]") == 0);
+  build_clear(&q);
+
+  /* No Path under a root: the value is the root itself. */
+  EXPECT(build_from(&q, "@.*.*.signal", leaves + 2, 1) == 0);
+  EXPECT(strcmp(dv[0].path, "@.*.*.signal") == 0);
+  stub_reset();
+  query_dispatch_reply(&q, b.head);
+  EXPECT(stub_dispatches_num == 3);
+  build_clear(&q);
+
+  /* Leaves take no prefix; without a root a value needs a Path. */
+  const char *prefixed[] = {"@.signal"};
+  EXPECT(build_from(&q, "*.*", prefixed, 1) == -1);
+  build_clear(&q);
+  EXPECT(build_from(&q, NULL, leaves + 2, 1) == -1);
+  build_clear(&q);
+  blob_buf_free(&b);
+}
+
+static void lookup_rules(void) {
+  ubus_value_t dv[1];
+  ubus_query_t q = {.name = "names", .values = dv};
+  const char *two[] = {"*.*.name"}, *none[] = {"name"}, *marked[] = {"*{a.b}"};
+
+  for (int i = 0; i < 3; i++) {
+    const char **leaf = i == 0 ? two : i == 1 ? none : marked;
+    memset(dv, 0, sizeof(dv));
+    dv[0].path = strdup(leaf[0]);
+    dv[0].name = strdup("name");
+    q.values_num = 1;
+    EXPECT(value_build(&q, &dv[0]) == -1);
+    value_free(&dv[0]);
+  }
+  memset(dv, 0, sizeof(dv));
+  dv[0].path = strdup("*.name");
+  dv[0].name = strdup("name");
+  EXPECT(value_build(&q, &dv[0]) == 0);
+  value_free(&dv[0]);
+}
+
+static void mark_resolution(void) {
+  ubus_value_t lv[2], nv[1], dv[1];
   ubus_query_t q1 = {.name = "names", .values = lv};
-  ubus_query_t q2 = {.name = "net.lan", .values = dv}; /* a dot in the name */
-  ubus_query_t *list[2] = {&q1, &q2};
+  ubus_query_t q2 = {.name = "net.lan", .values = nv}; /* a dot in the name */
+  ubus_query_t q3 = {.name = "sta", .values = dv};
+  ubus_query_t *list[3] = {&q1, &q2, &q3};
   ubus_query_t **saved = queries;
   size_t saved_num = queries_num;
 
   memset(lv, 0, sizeof(lv));
+  memset(nv, 0, sizeof(nv));
   memset(dv, 0, sizeof(dv));
   lv[0].name = "name";
   lv[1].name = "ip";
-  dv[0].name = "host";
+  nv[0].name = "host";
   q1.values_num = 2;
   q2.values_num = 1;
   queries = list;
-  queries_num = 2;
+  queries_num = 3;
   /* Always "query.lookup", split at the last dot; nothing is guessed. */
-  EXPECT(map_resolve("names.name") == &lv[0]);
-  EXPECT(map_resolve("names.ip") == &lv[1]);
-  EXPECT(map_resolve("net.lan.host") == &dv[0]);
-  EXPECT(map_resolve("names") == NULL);
-  EXPECT(map_resolve("names.") == NULL);
-  EXPECT(map_resolve(".name") == NULL);
-  EXPECT(map_resolve("names.mac") == NULL);
-  EXPECT(map_resolve("other.name") == NULL);
-  q1.values_num = 1; /* one lookup: still no shortcut */
-  EXPECT(map_resolve("names") == NULL);
+  EXPECT(mark_resolve("names.name") == &lv[0]);
+  EXPECT(mark_resolve("names.ip") == &lv[1]);
+  EXPECT(mark_resolve("net.lan.host") == &nv[0]);
+  EXPECT(mark_resolve("names.mac") == NULL);
+  EXPECT(mark_resolve("other.name") == NULL);
+
+  const char *paths[] = {"*.*{names.ip}.x", "*{names.nosuch}.x",
+                         "*{nosuch.name}.x"};
+  for (int i = 0; i < 3; i++) {
+    EXPECT(path_parse(&dv[0], paths[i], NULL, 0) == 0);
+    EXPECT(value_marks_resolve(&q3, &dv[0]) == (i == 0 ? 0 : -1));
+    if (i == 0)
+      EXPECT(dv[0].marks[0] == NULL && dv[0].marks[1] == &lv[1]);
+    ubus_path_free(&dv[0].steps);
+    sfree(dv[0].marks);
+  }
   queries = saved;
   queries_num = saved_num;
 }
@@ -835,8 +1006,11 @@ int main(void) {
   dispatch_reply();
   dispatch_counter_skips_negative();
   lookup_table();
-  map_replaces_last_key();
-  map_resolution();
+  marks_rename_marked_key();
+  marks_two_wildcards();
+  root_and_leaf();
+  lookup_rules();
+  mark_resolution();
   fuzz_replies();
   if (unit_failures) {
     fprintf(stderr, "unit: %d failure(s)\n", unit_failures);
