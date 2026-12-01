@@ -71,8 +71,7 @@ typedef struct {
   char *name;
   char *object;
   char *method;
-  char *root; /* the query's Path, or NULL */
-  ubus_path_t root_steps;
+  char *root;           /* the query's Path, or NULL */
   struct blob_buf args; /* message sent with the call; empty without Args */
   cdtime_t interval;    /* 0: collectd's global interval */
   ubus_value_t *values;
@@ -146,12 +145,6 @@ static void value_free(ubus_value_t *v) {
   sfree(v->type);
   sfree(v->type_instance);
   sfree(v->plugin_instance);
-}
-
-/* Parses str into v->steps; on failure err says why. Returns 0 or -1. */
-static int path_parse(ubus_value_t *v, const char *str, char *err,
-                      size_t err_size) {
-  return ubus_path_parse(&v->steps, str, err, err_size);
 }
 
 static size_t value_wildcards(const ubus_value_t *v) {
@@ -381,10 +374,6 @@ static int query_args_set(ubus_query_t *q, const char *json) {
   return 0;
 }
 
-/* Returns -1 if two values of q would always dispatch under the same
- * identifier. Wildcard values are compared with empty keys, one per "*"
- * (joined: n-1 dashes): two of them with the same names collide on every
- * key both match. */
 /* The key value_identity() gets for v with every "*" matching an empty key:
  * NULL without wildcards, else n-1 dashes in buf. */
 static const char *placeholder_keys(const ubus_value_t *v, char *buf,
@@ -399,6 +388,10 @@ static const char *placeholder_keys(const ubus_value_t *v, char *buf,
   return buf;
 }
 
+/* Returns -1 if two values of q would always dispatch under the same
+ * identifier. Wildcard values are compared with empty keys, one per "*"
+ * (joined: n-1 dashes): two of them with the same names collide on every
+ * key both match. */
 static int query_check_duplicates(const ubus_query_t *q) {
   for (size_t i = 0; i < q->values_num; i++) {
     value_list_t a = VALUE_LIST_INIT;
@@ -554,7 +547,6 @@ static void query_free(ubus_query_t *q) {
     value_free(&q->values[i]);
   sfree(q->values);
   blob_buf_free(&q->args);
-  ubus_path_free(&q->root_steps);
   sfree(q->root);
   sfree(q->name);
   sfree(q->object);
@@ -650,9 +642,10 @@ static int value_config(ubus_query_t *q, oconfig_item_t *ci) {
   return 0;
 }
 
-/* Makes v's whole path from q's Path (if any) and v's own Path, parses it
- * and checks what depends on it. Returns 0 or -1. */
-static int value_build(ubus_query_t *q, ubus_value_t *v) {
+/* Makes v's whole path from q's Path (if any; parsed into root) and v's own
+ * Path, parses it and checks what depends on it. Returns 0 or -1. */
+static int value_build(const ubus_query_t *q, const ubus_path_t *root,
+                       ubus_value_t *v) {
   char err[128];
   int status = 0;
 
@@ -661,7 +654,7 @@ static int value_build(ubus_query_t *q, ubus_value_t *v) {
       ERROR("ubus plugin: query \"%s\": <Value> needs a Path", q->name);
       return -1;
     }
-    if (path_parse(v, v->path, err, sizeof(err)) != 0) {
+    if (ubus_path_parse(&v->steps, v->path, err, sizeof(err)) != 0) {
       ERROR("ubus plugin: query \"%s\": invalid Path \"%s\": %s", q->name,
             v->path, err);
       return -1;
@@ -683,8 +676,7 @@ static int value_build(ubus_query_t *q, ubus_value_t *v) {
       whole = ssnprintf_alloc("%s%s", q->root, v->path);
     else
       whole = ssnprintf_alloc("%s.%s", q->root, v->path);
-    status =
-        whole != NULL ? ubus_path_concat(&v->steps, &q->root_steps, &leaf) : -1;
+    status = whole != NULL ? ubus_path_concat(&v->steps, root, &leaf) : -1;
     ubus_path_free(&leaf);
     sfree(v->path);
     v->path = whole;
@@ -774,14 +766,16 @@ static int query_config(oconfig_item_t *ci) {
     status = -1;
   }
   char err[128];
+  ubus_path_t root = {0};
   if (status == 0 && q->root != NULL &&
-      ubus_path_parse(&q->root_steps, q->root, err, sizeof(err)) != 0) {
+      ubus_path_parse(&root, q->root, err, sizeof(err)) != 0) {
     ERROR("ubus plugin: query \"%s\": invalid Path \"%s\": %s", q->name,
           q->root, err);
     status = -1;
   }
   for (size_t i = 0; i < q->values_num && status == 0; i++)
-    status = value_build(q, &q->values[i]);
+    status = value_build(q, &root, &q->values[i]);
+  ubus_path_free(&root);
   if (status == 0)
     status = query_check_duplicates(q);
   for (size_t i = 0; i < queries_num && status == 0; i++) {
@@ -858,7 +852,6 @@ static int value_marks_resolve(const ubus_query_t *q, ubus_value_t *v) {
   const ubus_path_t *path = &v->steps;
   size_t w = 0;
 
-  sfree(v->marks);
   for (size_t i = 0; i < path->steps_num; i++) {
     const ubus_path_step_t *step = &path->steps[i];
 

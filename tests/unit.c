@@ -35,7 +35,7 @@ static walk_record_t walk(struct blob_buf *b, const char *path) {
   ubus_query_t q = {.name = "test"};
   ubus_value_t v = {0};
   walk_record_t r = {0};
-  if (path_parse(&v, path, NULL, 0) == 0)
+  if (ubus_path_parse(&v.steps, path, NULL, 0) == 0)
     reply_walk(&q, &v, b->head, walk_record, &r);
   value_free(&v);
   return r;
@@ -197,7 +197,7 @@ static void identity(const char *query, const char *path, const char *type,
                      const char *key, value_list_t *vl) {
   ubus_query_t q = {.name = (char *)query};
   ubus_value_t v = {0};
-  EXPECT(path_parse(&v, path, NULL, 0) == 0);
+  EXPECT(ubus_path_parse(&v.steps, path, NULL, 0) == 0);
   v.type = (char *)type;
   v.type_instance = (char *)type_instance;
   v.plugin_instance = (char *)plugin_instance;
@@ -291,7 +291,7 @@ static void add_value(ubus_query_t *q, const char *path, const char *type,
                       const char *type_instance) {
   ubus_value_t *v = &q->values[q->values_num++];
   memset(v, 0, sizeof(*v));
-  EXPECT(path_parse(v, path, NULL, 0) == 0);
+  EXPECT(ubus_path_parse(&v->steps, path, NULL, 0) == 0);
   v->path = (char *)path;
   v->type = (char *)type;
   v->type_instance = (char *)type_instance;
@@ -541,7 +541,7 @@ static void lookup_table(void) {
   struct blob_buf b = {0};
 
   memset(lv, 0, sizeof(lv));
-  EXPECT(path_parse(&lv[0], "*.name", NULL, 0) == 0);
+  EXPECT(ubus_path_parse(&lv[0].steps, "*.name", NULL, 0) == 0);
   lv[0].name = strdup("name");
   names.values_num = 1;
 
@@ -573,7 +573,7 @@ static void names_lookup(ubus_query_t *names, ubus_value_t *lv) {
   struct blob_buf b = {0};
 
   memset(lv, 0, sizeof(*lv));
-  EXPECT(path_parse(lv, "*.name", NULL, 0) == 0);
+  EXPECT(ubus_path_parse(&lv->steps, "*.name", NULL, 0) == 0);
   lv->name = strdup("name");
   names->name = "names";
   names->values = lv;
@@ -680,7 +680,7 @@ static void marks_two_wildcards(void) {
 
   names_lookup(&names, &lv[0]);
   memset(av, 0, sizeof(av));
-  EXPECT(path_parse(&av[0], "*.band", NULL, 0) == 0);
+  EXPECT(ubus_path_parse(&av[0].steps, "*.band", NULL, 0) == 0);
   av[0].name = strdup("band");
   aps.values_num = 1;
   blob_buf_init(&b, 0);
@@ -706,19 +706,21 @@ static void marks_two_wildcards(void) {
 static int build_from(ubus_query_t *q, const char *root, const char **leaves,
                       size_t n) {
   int status = 0;
+  ubus_path_t steps = {0};
 
   q->root = root != NULL ? strdup(root) : NULL;
   if (root != NULL)
-    EXPECT(ubus_path_parse(&q->root_steps, root, NULL, 0) == 0);
+    EXPECT(ubus_path_parse(&steps, root, NULL, 0) == 0);
   for (size_t i = 0; i < n; i++) {
     ubus_value_t *v = &q->values[q->values_num++];
     memset(v, 0, sizeof(*v));
     v->path = leaves[i] != NULL ? strdup(leaves[i]) : NULL;
     v->type = strdup("gauge");
     v->ds_type = DS_TYPE_GAUGE;
-    if (value_build(q, v) != 0)
+    if (value_build(q, &steps, v) != 0)
       status = -1;
   }
+  ubus_path_free(&steps);
   return status;
 }
 
@@ -726,7 +728,6 @@ static void build_clear(ubus_query_t *q) {
   for (size_t i = 0; i < q->values_num; i++)
     value_free(&q->values[i]);
   q->values_num = 0;
-  ubus_path_free(&q->root_steps);
   sfree(q->root);
 }
 
@@ -782,13 +783,13 @@ static void lookup_rules(void) {
     dv[0].path = strdup(leaf[0]);
     dv[0].name = strdup("name");
     q.values_num = 1;
-    EXPECT(value_build(&q, &dv[0]) == -1);
+    EXPECT(value_build(&q, &(ubus_path_t){0}, &dv[0]) == -1);
     value_free(&dv[0]);
   }
   memset(dv, 0, sizeof(dv));
   dv[0].path = strdup("*.name");
   dv[0].name = strdup("name");
-  EXPECT(value_build(&q, &dv[0]) == 0);
+  EXPECT(value_build(&q, &(ubus_path_t){0}, &dv[0]) == 0);
   value_free(&dv[0]);
 }
 
@@ -821,7 +822,7 @@ static void mark_resolution(void) {
   const char *paths[] = {"*.*{names.ip}.x", "*{names.nosuch}.x",
                          "*{nosuch.name}.x"};
   for (int i = 0; i < 3; i++) {
-    EXPECT(path_parse(&dv[0], paths[i], NULL, 0) == 0);
+    EXPECT(ubus_path_parse(&dv[0].steps, paths[i], NULL, 0) == 0);
     EXPECT(value_marks_resolve(&q3, &dv[0]) == (i == 0 ? 0 : -1));
     if (i == 0)
       EXPECT(dv[0].marks[0] == NULL && dv[0].marks[1] == &lv[1]);
@@ -901,7 +902,8 @@ static void shared_reply_dispatches_all(void) {
   struct blob_buf b = {0};
 
   memset(nv, 0, sizeof(nv));
-  EXPECT(path_parse(&nv[0], "[\"hostapd.phy1-ap0\"].*.name", NULL, 0) == 0);
+  EXPECT(ubus_path_parse(&nv[0].steps, "[\"hostapd.phy1-ap0\"].*.name", NULL,
+                         0) == 0);
   nv[0].name = strdup("name");
   names.values_num = 1;
   add_value(&sta, "*.*{names.name}.signal", "signal_power", "signal");
@@ -1065,7 +1067,7 @@ static void fuzz_replies(void) {
       fuzz_path(paths[i], sizeof(paths[i]));
       ubus_value_t *v = &q.values[q.values_num];
       memset(v, 0, sizeof(*v));
-      if (path_parse(v, paths[i], NULL, 0) != 0)
+      if (ubus_path_parse(&v->steps, paths[i], NULL, 0) != 0)
         continue;
       v->path = paths[i];
       v->type = (char *)types[fuzz_next() % STATIC_ARRAY_SIZE(types)];
