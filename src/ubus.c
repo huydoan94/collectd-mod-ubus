@@ -44,6 +44,7 @@
 typedef struct {
   char *key;
   char *name;
+  size_t order; /* position in the reply, so equal keys keep it */
 } ubus_name_t;
 
 /* One configured <Value>: where to find a number in the reply and how to
@@ -463,11 +464,33 @@ static int query_check_duplicates(const ubus_query_t *q) {
   return 0;
 }
 
+/* Orders a lookup table by key ignoring case, then by position in the
+ * reply. */
+static int name_compare(const void *a, const void *b) {
+  const ubus_name_t *na = a, *nb = b;
+  int c = strcasecmp(na->key, nb->key);
+
+  if (c != 0)
+    return c;
+  return na->order < nb->order ? -1 : na->order > nb->order;
+}
+
 /* The name lookup value v maps key to (compared ignoring case, as MAC
- * addresses come in either), or NULL. */
+ * addresses come in either; the first in the reply when a key repeats), or
+ * NULL. The table is sorted by name_compare(). */
 static const char *lookup_name(const ubus_value_t *v, const char *key) {
-  for (size_t i = 0; i < v->names_num; i++) {
-    const ubus_name_t *n = &v->names[i];
+  size_t lo = 0, hi = v->names_num;
+
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    const ubus_name_t *n = &v->names[mid];
+    if (strcasecmp(n->key, key) < 0)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  if (lo < v->names_num) {
+    const ubus_name_t *n = &v->names[lo];
     if (strcasecmp(n->key, key) == 0)
       return n->name;
   }
@@ -544,6 +567,7 @@ static void collect_name(const ubus_query_t *q, const ubus_value_t *v,
     c->size = size;
   }
   ubus_name_t *n = &c->names[c->num];
+  n->order = c->num;
   n->key = strdup(key);
   n->name = strdup(name);
   if (n->key == NULL || n->name == NULL) {
@@ -568,6 +592,8 @@ static void query_dispatch_reply(ubus_query_t *q, struct blob_attr *msg) {
       continue;
     names_collect_t c = {0};
     reply_walk(q, v, msg, collect_name, &c);
+    if (c.num > 1)
+      qsort(c.names, c.num, sizeof(*c.names), name_compare);
     names_free(v->names, v->names_num);
     v->names = c.names;
     v->names_num = c.num;

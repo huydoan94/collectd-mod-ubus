@@ -593,6 +593,45 @@ static void lookup_table(void) {
   blob_buf_free(&b);
 }
 
+/* A sorted table: every key found whatever its case, the first in the
+ * reply when a key repeats, unknown keys not. */
+static void lookup_table_many(void) {
+  ubus_value_t lv[1];
+  ubus_query_t names = {.name = "names", .values = lv};
+  struct blob_buf b = {0};
+
+  memset(lv, 0, sizeof(lv));
+  EXPECT(ubus_path_parse(&lv[0].steps, "*.name", NULL, 0) == 0);
+  lv[0].name = strdup("name");
+  names.values_num = 1;
+  blob_buf_init(&b, 0);
+  for (int i = 99; i >= 0; i--) {
+    char key[24], name[24];
+    snprintf(key, sizeof(key), "%s:%02X", i % 2 ? "aa:bb" : "AA:BB", i);
+    snprintf(name, sizeof(name), "host-%d", i);
+    void *t = blobmsg_open_table(&b, key);
+    blobmsg_add_string(&b, "name", name);
+    blobmsg_close_table(&b, t);
+  }
+  void *t = blobmsg_open_table(&b, "aa:bb:07");
+  blobmsg_add_string(&b, "name", "later");
+  blobmsg_close_table(&b, t);
+  query_dispatch_reply(&names, b.head);
+  EXPECT(lv[0].names_num == 101);
+  for (int i = 0; i < 100; i++) {
+    char key[24], want[24];
+    snprintf(key, sizeof(key), "aa:bb:%02x", i);
+    snprintf(want, sizeof(want), "host-%d", i);
+    const char *got = lookup_name(&lv[0], key);
+    EXPECT(got != NULL && strcmp(got, want) == 0);
+  }
+  EXPECT(lookup_name(&lv[0], "aa:bb:ff") == NULL);
+  EXPECT(lookup_name(&lv[0], "") == NULL);
+  EXPECT(lookup_name(&lv[0], "zz") == NULL);
+  value_free(&lv[0]);
+  blob_buf_free(&b);
+}
+
 /* names: a lookup query "names" with <Value name> Path "*.name", filled
  * from build_hints(). */
 static void names_lookup(ubus_query_t *names, ubus_value_t *lv) {
@@ -1146,6 +1185,7 @@ int main(void) {
   dispatch_reply();
   dispatch_counter_skips_negative();
   lookup_table();
+  lookup_table_many();
   marks_rename_marked_key();
   marks_two_wildcards();
   root_and_leaf();
