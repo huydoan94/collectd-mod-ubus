@@ -202,7 +202,8 @@ static void identity(const char *query, const char *path, const char *type,
   v.type_instance = (char *)type_instance;
   v.plugin_instance = (char *)plugin_instance;
   memset(vl, 0, sizeof(*vl));
-  value_identity(&q, &v, key, vl);
+  EXPECT(value_names_set(&q, &v) == 0);
+  value_identity(&v, key, vl);
   v.type = v.type_instance = v.plugin_instance = NULL;
   value_free(&v);
 }
@@ -295,6 +296,7 @@ static void add_value(ubus_query_t *q, const char *path, const char *type,
   v->path = (char *)path;
   v->type = (char *)type;
   v->type_instance = (char *)type_instance;
+  EXPECT(value_names_set(q, v) == 0);
   const data_set_t *ds = plugin_get_ds(type);
   const data_source_t *source = ds != NULL ? ds->ds : NULL;
   v->ds_type = source != NULL ? source->type : DS_TYPE_GAUGE;
@@ -1071,6 +1073,7 @@ static void fuzz_replies(void) {
         continue;
       v->path = paths[i];
       v->type = (char *)types[fuzz_next() % STATIC_ARRAY_SIZE(types)];
+      EXPECT(value_names_set(&q, v) == 0);
       const data_set_t *ds = plugin_get_ds(v->type);
       const data_source_t *source = ds != NULL ? ds->ds : NULL;
       v->ds_type = source != NULL ? source->type : DS_TYPE_GAUGE;

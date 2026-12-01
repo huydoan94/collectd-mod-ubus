@@ -57,8 +57,13 @@ typedef struct ubus_value_s {
   char *type_instance;   /* NULL: default rule */
   char *plugin_instance; /* NULL: the query name */
   int ds_type;           /* DS_TYPE_*, set at init */
-  char *name;            /* lookup values only */
-  ubus_name_t *names;    /* lookup values: the table from the last reply */
+  /* Ready-made parts of the identifier, set by value_names_set(): the
+   * plugin instance before the matched keys and the type instance, both
+   * sanitised. */
+  char *name_base;
+  char *name_type_instance;
+  char *name;         /* lookup values only */
+  ubus_name_t *names; /* lookup values: the table from the last reply */
   size_t names_num;
   /* The lookup of each "*" in path order, NULL where it has no mark;
    * resolved at init. */
@@ -145,6 +150,8 @@ static void value_free(ubus_value_t *v) {
   sfree(v->type);
   sfree(v->type_instance);
   sfree(v->plugin_instance);
+  sfree(v->name_base);
+  sfree(v->name_type_instance);
 }
 
 static size_t value_wildcards(const ubus_value_t *v) {
@@ -328,21 +335,10 @@ static void name_sanitize(char *s) {
       *s = '_';
 }
 
-/* Fills plugin, plugin_instance, type and type_instance of vl for a value
- * matched with the wildcard key (NULL without a wildcard). */
-static void value_identity(const ubus_query_t *q, const ubus_value_t *v,
-                           const char *key, value_list_t *vl) {
-  const char *base = v->plugin_instance != NULL ? v->plugin_instance : q->name;
+/* Sets v's ready-made identifier parts from q's name and v's settings and
+ * path. Returns 0, or -1 when out of memory. */
+static int value_names_set(const ubus_query_t *q, ubus_value_t *v) {
   const char *type_instance = v->type_instance;
-
-  sstrncpy(vl->plugin, "ubus", sizeof(vl->plugin));
-  if (key != NULL)
-    snprintf(vl->plugin_instance, sizeof(vl->plugin_instance), "%s-%s", base,
-             key);
-  else
-    sstrncpy(vl->plugin_instance, base, sizeof(vl->plugin_instance));
-  name_sanitize(vl->plugin_instance);
-  sstrncpy(vl->type, v->type, sizeof(vl->type));
 
   if (type_instance == NULL) {
     /* Default: the last step other than "*", unless it only repeats the
@@ -359,8 +355,35 @@ static void value_identity(const ubus_query_t *q, const ubus_value_t *v,
       break;
     }
   }
-  sstrncpy(vl->type_instance, type_instance, sizeof(vl->type_instance));
-  name_sanitize(vl->type_instance);
+  sfree(v->name_base);
+  sfree(v->name_type_instance);
+  v->name_base =
+      strdup(v->plugin_instance != NULL ? v->plugin_instance : q->name);
+  v->name_type_instance = strdup(type_instance);
+  if (v->name_base == NULL || v->name_type_instance == NULL)
+    return -1;
+  name_sanitize(v->name_base);
+  name_sanitize(v->name_type_instance);
+  return 0;
+}
+
+/* Fills plugin, plugin_instance, type and type_instance of vl for a value
+ * matched with the wildcard key (NULL without a wildcard). Sanitising works
+ * character by character, so only key needs it here. */
+static void value_identity(const ubus_value_t *v, const char *key,
+                           value_list_t *vl) {
+  sstrncpy(vl->plugin, "ubus", sizeof(vl->plugin));
+  if (key != NULL) {
+    size_t skip = strlen(v->name_base) + 1;
+    snprintf(vl->plugin_instance, sizeof(vl->plugin_instance), "%s-%s",
+             v->name_base, key);
+    size_t len = strlen(vl->plugin_instance);
+    name_sanitize(vl->plugin_instance + (skip < len ? skip : len));
+  } else {
+    sstrncpy(vl->plugin_instance, v->name_base, sizeof(vl->plugin_instance));
+  }
+  sstrncpy(vl->type, v->type, sizeof(vl->type));
+  sstrncpy(vl->type_instance, v->name_type_instance, sizeof(vl->type_instance));
 }
 
 /* Sets the message sent with every call of q from a JSON object. Returns -1
@@ -410,7 +433,7 @@ static int query_check_duplicates(const ubus_query_t *q) {
     }
 
     char keys_a[DATA_MAX_NAME_LEN];
-    value_identity(q, va, placeholder_keys(va, keys_a, sizeof(keys_a)), &a);
+    value_identity(va, placeholder_keys(va, keys_a, sizeof(keys_a)), &a);
     for (size_t j = i + 1; j < q->values_num; j++) {
       value_list_t b = VALUE_LIST_INIT;
       const ubus_value_t *vb = &q->values[j];
@@ -418,7 +441,7 @@ static int query_check_duplicates(const ubus_query_t *q) {
       if (vb->name != NULL)
         continue;
       char keys_b[DATA_MAX_NAME_LEN];
-      value_identity(q, vb, placeholder_keys(vb, keys_b, sizeof(keys_b)), &b);
+      value_identity(vb, placeholder_keys(vb, keys_b, sizeof(keys_b)), &b);
       if (strcmp(a.plugin_instance, b.plugin_instance) == 0 &&
           strcmp(a.type, b.type) == 0 &&
           strcmp(a.type_instance, b.type_instance) == 0) {
@@ -479,8 +502,7 @@ static void dispatch_leaf(const ubus_query_t *q, const ubus_value_t *v,
           v->path, v->type);
     return;
   }
-  value_identity(q, v, keys_join(v, keys, keys_num, joined, sizeof(joined)),
-                 &vl);
+  value_identity(v, keys_join(v, keys, keys_num, joined, sizeof(joined)), &vl);
   vl.values = &value;
   vl.values_len = 1;
   vl.interval = q->interval;
@@ -702,6 +724,10 @@ static int value_build(const ubus_query_t *q, const ubus_path_t *root,
     ERROR("ubus plugin: query \"%s\": <Value \"%s\">: a lookup Path cannot "
           "hold marks",
           q->name, v->name);
+    return -1;
+  }
+  if (v->name == NULL && value_names_set(q, v) != 0) {
+    ERROR("ubus plugin: out of memory");
     return -1;
   }
   return 0;
