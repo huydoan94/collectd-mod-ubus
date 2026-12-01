@@ -41,6 +41,30 @@ static walk_record_t walk(struct blob_buf *b, const char *path) {
   return r;
 }
 
+/* More "*" than the walk keeps on the stack: the keys move to the heap. */
+static void walk_deep_wildcards(void) {
+  struct blob_buf b = {0};
+  void *t[17];
+  char path[64] = "";
+
+  blob_buf_init(&b, 0);
+  for (int i = 0; i < 17; i++) {
+    char key[4];
+    snprintf(key, sizeof(key), "k%d", i);
+    t[i] = blobmsg_open_table(&b, key);
+    strcat(path, i > 0 ? ".*" : "*");
+  }
+  blobmsg_add_u32(&b, "v", 9);
+  for (int i = 16; i >= 0; i--)
+    blobmsg_close_table(&b, t[i]);
+  strcat(path, ".v");
+  walk_record_t r = walk(&b, path);
+  EXPECT(r.num == 1 && r.ints[0] == 9);
+  EXPECT(strcmp(r.keys[0], "k0-k1-k2-k3-k4-k5-k6-k7-k8-k9-k10-k11-k12-k13-"
+                           "k14-k15-k16") == 0);
+  blob_buf_free(&b);
+}
+
 static void walk_table_leaf(void) {
   struct blob_buf b = {0};
   blob_buf_init(&b, 0);
@@ -1106,6 +1130,7 @@ int main(void) {
   walk_dotted_keys();
   walk_index_kinds();
   walk_table_leaf();
+  walk_deep_wildcards();
   walk_array_index();
   walk_wildcard_table();
   walk_wildcard_array();

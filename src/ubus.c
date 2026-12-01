@@ -274,14 +274,21 @@ static void reply_walk(const ubus_query_t *q, const ubus_value_t *v,
                        struct blob_attr *msg, walk_cb cb, void *ctx) {
   const ubus_path_t *path = &v->steps;
 
+  /* The keys matched so far; on the stack for any usual path. */
+  const char *stack[16];
+  const char **keys = stack;
+
   if (msg == NULL || path->steps_num == 0)
     return;
-  const char **keys = calloc(path->wildcards + 1, sizeof(*keys));
-  if (keys == NULL)
-    return;
+  if (path->wildcards >= STATIC_ARRAY_SIZE(stack)) {
+    keys = calloc(path->wildcards, sizeof(*keys));
+    if (keys == NULL)
+      return;
+  }
   walk_level(q, v, blob_data(msg), blob_len(msg), BLOBMSG_TYPE_TABLE, 0, keys,
              0, cb, ctx);
-  free(keys);
+  if (keys != stack)
+    free(keys);
 }
 
 /* Converts a numeric leaf for a data source of ds_type. Returns -1 when the
@@ -513,6 +520,7 @@ static void dispatch_leaf(const ubus_query_t *q, const ubus_value_t *v,
 typedef struct {
   ubus_name_t *names;
   size_t num;
+  size_t size; /* allocated entries */
 } names_collect_t;
 
 static void collect_name(const ubus_query_t *q, const ubus_value_t *v,
@@ -527,11 +535,15 @@ static void collect_name(const ubus_query_t *q, const ubus_value_t *v,
   (void)v;
   if (key == NULL || name == NULL || name[0] == '\0')
     return;
-  ubus_name_t *names = realloc(c->names, (c->num + 1) * sizeof(*names));
-  if (names == NULL)
-    return;
-  c->names = names;
-  ubus_name_t *n = &names[c->num];
+  if (c->num == c->size) {
+    size_t size = c->size > 0 ? 2 * c->size : 16;
+    ubus_name_t *names = realloc(c->names, size * sizeof(*names));
+    if (names == NULL)
+      return;
+    c->names = names;
+    c->size = size;
+  }
+  ubus_name_t *n = &c->names[c->num];
   n->key = strdup(key);
   n->name = strdup(name);
   if (n->key == NULL || n->name == NULL) {
