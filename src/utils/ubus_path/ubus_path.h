@@ -24,7 +24,9 @@
  *
  * Parses the key paths of the ubus plugin: dot-separated keys plus the
  * key, index and wildcard parts of jsonfilter's syntax, for example
- * memory.free, clients.*.signal or @["hostapd.phy1-ap0"][*].signal.
+ * memory.free, clients.*.signal or @["hostapd.phy1-ap0"][*].signal, and
+ * marks naming the lookup that renames a wildcard's key, as in
+ * *.*{names.name}.signal.
  **/
 
 #ifndef UTILS_UBUS_PATH_H
@@ -42,6 +44,7 @@ typedef struct {
   ubus_path_kind_t kind;
   char *key;  /* the key; for UBUS_PATH_INDEX its decimal text; "*" */
   long index; /* UBUS_PATH_INDEX only */
+  char *map;  /* UBUS_PATH_ANY only: "query.lookup" of its mark, or NULL */
 } ubus_path_step_t;
 
 typedef struct {
@@ -58,6 +61,16 @@ typedef struct {
  * err_size > 0). path is empty after a failure; free it either way. */
 int ubus_path_parse(ubus_path_t *path, const char *str, char *err,
                     size_t err_size);
+
+/* Like ubus_path_parse(), for the part of a value's path below its query's
+ * Path: an "@" or "$" prefix is an error. */
+int ubus_path_parse_leaf(ubus_path_t *path, const char *str, char *err,
+                         size_t err_size);
+
+/* Copies the steps of root, then those of leaf, into dst. Returns 0, or -1
+ * when out of memory (dst is then empty). Free dst either way. */
+int ubus_path_concat(ubus_path_t *dst, const ubus_path_t *root,
+                     const ubus_path_t *leaf);
 
 void ubus_path_free(ubus_path_t *path);
 

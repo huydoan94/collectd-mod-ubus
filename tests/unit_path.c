@@ -158,6 +158,92 @@ static void path_errors(void) {
   bad("[\"a\\0\"]", "NUL in string at offset 3");
 }
 
+/* The mark of step i of str, or NULL ("-" in want means no mark). */
+static void marks(const char *str, size_t n, ...) {
+  ubus_path_t path;
+  char err[128];
+  va_list ap;
+
+  if (ubus_path_parse(&path, str, err, sizeof(err)) != 0) {
+    fprintf(stderr, "marks: \"%s\" rejected: %s\n", str, err);
+    unit_failures++;
+    return;
+  }
+  EXPECT(path.steps_num == n);
+  va_start(ap, n);
+  for (size_t i = 0; i < n && i < path.steps_num; i++) {
+    const char *want = va_arg(ap, const char *);
+    const char *got = path.steps[i].map;
+    if (strcmp(want, "-") == 0 ? got != NULL
+                               : got == NULL || strcmp(got, want) != 0) {
+      fprintf(stderr, "marks: \"%s\" step %zu: \"%s\", expected \"%s\"\n", str,
+              i, got != NULL ? got : "(none)", want);
+      unit_failures++;
+    }
+  }
+  va_end(ap);
+  ubus_path_free(&path);
+}
+
+static void path_marks(void) {
+  ok("*.*{names.name}.signal", 2, 3, "*", "*", "signal");
+  marks("*.*{names.name}.signal", 3, "-", "names.name", "-");
+  marks("[*]{a.b}", 1, "a.b");
+  marks("*{a.b}.*{c.d}", 2, "a.b", "c.d");
+  marks("*{a.b.c}", 1, "a.b.c");
+  marks("@[\"x\"][*]{q.l}.y", 3, "-", "q.l", "-");
+  ok("[\"a{b\"]", 0, 1, "a{b");
+  ok("a}b", 0, 1, "a}b");
+  bad("*{names.name", "missing \"}\" at offset 1");
+  bad("*{}", "empty mark at offset 1");
+  bad("*{names}", "mark must be \"query.lookup\" at offset 1");
+  bad("*{.x}", "mark must be \"query.lookup\" at offset 1");
+  bad("*{x.}", "mark must be \"query.lookup\" at offset 1");
+  bad("signal{a.b}", "a mark needs a \"*\" before it at offset 6");
+  bad("[\"x\"]{a.b}", "a mark needs a \"*\" before it at offset 5");
+  bad("a{b", "a mark needs a \"*\" before it at offset 1");
+  bad("{a.b}", "a mark needs a \"*\" before it at offset 0");
+  bad("*{a.b}{c.d}", "a mark needs a \"*\" before it at offset 6");
+  bad("*{a.b}x", "expected \".\" or \"[\" at offset 6");
+}
+
+static void path_leaf(void) {
+  ubus_path_t path;
+  char err[128];
+
+  EXPECT(ubus_path_parse_leaf(&path, "@.x", err, sizeof(err)) == -1);
+  EXPECT(strcmp(err, "prefix \"@\" or \"$\" only on the query's Path at "
+                     "offset 0") == 0);
+  EXPECT(ubus_path_parse_leaf(&path, "$[0]", err, sizeof(err)) == -1);
+  EXPECT(ubus_path_parse_leaf(&path, "[\"k\"].x", err, sizeof(err)) == 0);
+  EXPECT(path.steps_num == 2 && strcmp(path.steps[0].key, "k") == 0);
+  ubus_path_free(&path);
+  EXPECT(ubus_path_parse_leaf(&path, "signal", err, sizeof(err)) == 0);
+  EXPECT(path.steps_num == 1);
+  ubus_path_free(&path);
+  EXPECT(ubus_path_parse_leaf(&path, "@foo", err, sizeof(err)) == 0);
+  ubus_path_free(&path);
+}
+
+static void path_concat(void) {
+  ubus_path_t root, leaf, all;
+  char err[128];
+
+  EXPECT(ubus_path_parse(&root, "*.*{n.m}", err, sizeof(err)) == 0);
+  EXPECT(ubus_path_parse_leaf(&leaf, "measurements[*].rssi", err,
+                              sizeof(err)) == 0);
+  EXPECT(ubus_path_concat(&all, &root, &leaf) == 0);
+  EXPECT(all.steps_num == 5 && all.wildcards == 3);
+  EXPECT(all.steps[1].map != NULL && strcmp(all.steps[1].map, "n.m") == 0);
+  EXPECT(all.steps[1].map != root.steps[1].map);
+  EXPECT(strcmp(all.steps[2].key, "measurements") == 0);
+  EXPECT(all.steps[3].kind == UBUS_PATH_ANY && all.steps[3].map == NULL);
+  ubus_path_free(&all);
+  EXPECT(root.steps_num == 2 && leaf.steps_num == 3);
+  ubus_path_free(&root);
+  ubus_path_free(&leaf);
+}
+
 static void path_null_err(void) {
   ubus_path_t path;
   EXPECT(ubus_path_parse(&path, "a..b", NULL, 0) == -1);
@@ -173,4 +259,7 @@ void path_syntax_tests(void) {
   path_string_limit();
   path_errors();
   path_null_err();
+  path_marks();
+  path_leaf();
+  path_concat();
 }

@@ -24,12 +24,16 @@
  *
  * Path syntax:
  *   path    = [ "@" | "$" ] steps     ("@"/"$" only when "." or "[" follows)
- *   step    = label | "." label | "[" ( "*" | index | string ) "]"
- *   label   = characters up to the next "." or "["; exactly "*" is the
+ *   step    = ( label | "." label | "[" ( "*" | index | string ) "]" )
+ *             [ mark ]
+ *   label   = characters up to the next ".", "[" or "{"; exactly "*" is the
  *             wildcard
  *   string  = '…' or "…" with jsonfilter's escapes, at most 127 bytes
+ *   mark    = "{" query "." lookup "}", only after a wildcard: the key the
+ *             wildcard matched is replaced with a name from that lookup
  * Without a prefix the first label has no leading dot. Spaces are allowed
- * just inside brackets.
+ * just inside brackets. A leaf path (the part of a value's path below its
+ * query's Path) takes no prefix.
  **/
 
 #include "utils/ubus_path/ubus_path.h"
@@ -74,14 +78,14 @@ static int step_add(parser_t *p, ubus_path_kind_t kind, char *key, long index,
   if (kind == UBUS_PATH_ANY)
     path->wildcards++;
   steps[path->steps_num++] =
-      (ubus_path_step_t){.kind = kind, .key = key, .index = index};
+      (ubus_path_step_t){.kind = kind, .key = key, .index = index, .map = NULL};
   return 0;
 }
 
-/* A dot-form key: everything up to the next "." or "[". */
+/* A dot-form key: everything up to the next ".", "[" or "{". */
 static int parse_label(parser_t *p) {
   size_t start = p->pos;
-  size_t len = strcspn(p->str + start, ".[");
+  size_t len = strcspn(p->str + start, ".[{");
 
   if (len == 0)
     return fail(p, start, "empty key");
@@ -292,8 +296,40 @@ static int parse_bracket(parser_t *p) {
   return step_add(p, kind, key, index, start);
 }
 
-int ubus_path_parse(ubus_path_t *path, const char *str, char *err,
-                    size_t err_size) {
+/* "{" query "." lookup "}" at p->pos, after the step it marks. */
+static int parse_mark(parser_t *p) {
+  ubus_path_t *path = p->path;
+  size_t open = p->pos;
+  ubus_path_step_t *step =
+      path->steps_num > 0 ? &path->steps[path->steps_num - 1] : NULL;
+
+  if (step == NULL || step->kind != UBUS_PATH_ANY || step->map != NULL)
+    return fail(p, open, "a mark needs a \"*\" before it");
+  const char *start = p->str + open + 1;
+  const char *close = strchr(start, '}');
+  if (close == NULL)
+    return fail(p, open, "missing \"}\"");
+  size_t len = (size_t)(close - start);
+  if (len == 0)
+    return fail(p, open, "empty mark");
+  const char *dot = NULL;
+  for (const char *c = start; c < close; c++)
+    if (*c == '.')
+      dot = c;
+  if (dot == NULL || dot == start || dot + 1 == close)
+    return fail(p, open, "mark must be \"query.lookup\"");
+  step->map = strndup(start, len);
+  if (step->map == NULL)
+    return fail(p, open, "out of memory");
+  p->pos = open + len + 2;
+  return 0;
+}
+
+/* A whole path, or a leaf below a query's Path (no prefix). */
+typedef enum { PATH_WHOLE, PATH_LEAF } path_mode_t;
+
+static int parse(ubus_path_t *path, const char *str, path_mode_t mode,
+                 char *err, size_t err_size) {
   parser_t p = {
       .str = str, .pos = 0, .path = path, .err = err, .err_size = err_size};
   bool prefixed =
@@ -308,6 +344,8 @@ int ubus_path_parse(ubus_path_t *path, const char *str, char *err,
 
   if (str[0] == '\0')
     return fail(&p, 0, "empty path");
+  if (prefixed && mode == PATH_LEAF)
+    return fail(&p, 0, "prefix \"@\" or \"$\" only on the query's Path");
   if (prefixed)
     p.pos = 1;
 
@@ -315,7 +353,9 @@ int ubus_path_parse(ubus_path_t *path, const char *str, char *err,
        first = false) {
     char c = str[p.pos];
 
-    if (c == '[') {
+    if (c == '{') {
+      status = parse_mark(&p);
+    } else if (c == '[') {
       status = parse_bracket(&p);
     } else if (first) {
       status = parse_label(&p);
@@ -332,10 +372,54 @@ int ubus_path_parse(ubus_path_t *path, const char *str, char *err,
   return status;
 }
 
+int ubus_path_parse(ubus_path_t *path, const char *str, char *err,
+                    size_t err_size) {
+  return parse(path, str, PATH_WHOLE, err, err_size);
+}
+
+int ubus_path_parse_leaf(ubus_path_t *path, const char *str, char *err,
+                         size_t err_size) {
+  return parse(path, str, PATH_LEAF, err, err_size);
+}
+
+static int steps_copy(ubus_path_t *dst, const ubus_path_t *src) {
+  for (size_t i = 0; i < src->steps_num; i++) {
+    const ubus_path_step_t *s = &src->steps[i];
+    ubus_path_step_t *d = &dst->steps[dst->steps_num];
+
+    *d = (ubus_path_step_t){.kind = s->kind, .index = s->index};
+    d->key = strdup(s->key);
+    d->map = s->map != NULL ? strdup(s->map) : NULL;
+    dst->steps_num++;
+    if (d->key == NULL || (s->map != NULL && d->map == NULL))
+      return -1;
+    if (s->kind == UBUS_PATH_ANY)
+      dst->wildcards++;
+  }
+  return 0;
+}
+
+int ubus_path_concat(ubus_path_t *dst, const ubus_path_t *root,
+                     const ubus_path_t *leaf) {
+  size_t n = root->steps_num + leaf->steps_num;
+
+  dst->steps_num = 0;
+  dst->wildcards = 0;
+  dst->steps = n > 0 ? calloc(n, sizeof(*dst->steps)) : NULL;
+  if (n > 0 && dst->steps == NULL)
+    return -1;
+  if (steps_copy(dst, root) != 0 || steps_copy(dst, leaf) != 0) {
+    ubus_path_free(dst);
+    return -1;
+  }
+  return 0;
+}
+
 void ubus_path_free(ubus_path_t *path) {
   for (size_t i = 0; i < path->steps_num; i++) {
     ubus_path_step_t *step = &path->steps[i];
     free(step->key);
+    free(step->map);
   }
   free(path->steps);
   path->steps = NULL;
