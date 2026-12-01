@@ -77,23 +77,32 @@ typedef struct {
   cdtime_t interval;    /* 0: collectd's global interval */
   ubus_value_t *values;
   size_t values_num;
+} ubus_query_t;
+
+/* One ubus call made for every query asking the same: same Object, Method,
+ * Args and interval. Each reply is read by all of its queries, in config
+ * order. */
+typedef struct {
+  ubus_query_t **queries; /* the first one's Object, Method, Args are used */
+  size_t queries_num;
+  char *label;            /* 'query "a"' or 'queries "a", "b"', for logs */
   c_complain_t complaint; /* logs a failed call once, and its recovery */
   uint32_t object_id;     /* from the last lookup ... */
   uint64_t object_conn;   /* ... on connection ubus_conn; 0: none */
-  /* The call in flight. A query never has more than one: while it waits
-   * for its reply, reads send nothing (see query_call()). */
+  /* The call in flight. A call never has more than one: while it waits
+   * for its reply, reads send nothing (see call_read()). */
   struct ubus_request req;
   bool in_flight;
   cdtime_t sent;   /* when the call in flight was sent */
   int last_status; /* of the last call that completed */
-} ubus_query_t;
+} ubus_call_t;
 
 /* A call still in flight after this long is given up (its reply was lost)
  * and the next read sends a new one. */
 #define IN_FLIGHT_MAX TIME_T_TO_CDTIME_T(60)
 
-/* query_call() result: the call is still in flight; nothing was sent. */
-#define QUERY_IN_FLIGHT (-1)
+/* call_read() result: the call is still in flight; nothing was sent. */
+#define CALL_IN_FLIGHT (-1)
 
 static char *conf_socket; /* NULL: the libubus default */
 static int conf_timeout_ms = 2000;
@@ -103,6 +112,11 @@ static bool conf_failed;
  * pointer to theirs. */
 static ubus_query_t **queries;
 static size_t queries_num;
+
+/* The calls of the valid queries, built at init; allocated one by one for
+ * the read callbacks. */
+static ubus_call_t **calls;
+static size_t calls_num;
 
 /* One connection shared by all queries. A ubus_context is not safe for
  * concurrent requests and collectd runs read callbacks on several threads,
@@ -907,14 +921,73 @@ static int query_init(ubus_query_t *q) {
           q->name, conf_timeout_ms, CDTIME_T_TO_DOUBLE(q->interval));
     return -1;
   }
-  C_COMPLAIN_INIT(&q->complaint);
+  return 0;
+}
+
+/* Whether a and b ask the same call: same Object, Method, Args and
+ * interval (after init). */
+static bool query_same_call(const ubus_query_t *a, const ubus_query_t *b) {
+  const struct blob_buf *aa = &a->args, *ba = &b->args;
+  size_t len = blob_raw_len(aa->head);
+
+  return strcmp(a->object, b->object) == 0 &&
+         strcmp(a->method, b->method) == 0 && a->interval == b->interval &&
+         len == blob_raw_len(ba->head) && memcmp(aa->head, ba->head, len) == 0;
+}
+
+static void call_free(ubus_call_t *c) {
+  if (c == NULL)
+    return;
+  sfree(c->queries);
+  sfree(c->label);
+  sfree(c);
+}
+
+/* Adds q to the call asking the same, or to a new one. Returns 0 or -1. */
+static int calls_add(ubus_query_t *q) {
+  ubus_call_t *c = NULL;
+
+  for (size_t i = 0; i < calls_num && c == NULL; i++)
+    if (query_same_call(calls[i]->queries[0], q))
+      c = calls[i];
+  if (c == NULL) {
+    ubus_call_t **list = realloc(calls, (calls_num + 1) * sizeof(*list));
+    if (list == NULL)
+      return -1;
+    calls = list;
+    c = calloc(1, sizeof(*c));
+    if (c == NULL)
+      return -1;
+    C_COMPLAIN_INIT(&c->complaint);
+    calls[calls_num++] = c;
+  }
+  ubus_query_t **qs = realloc(c->queries, (c->queries_num + 1) * sizeof(*qs));
+  if (qs == NULL)
+    return -1;
+  c->queries = qs;
+  c->queries[c->queries_num++] = q;
+
+  /* label: 'query "a"', then 'queries "a", "b"'. */
+  char *label =
+      c->queries_num == 1
+          ? ssnprintf_alloc("query \"%s\"", q->name)
+          : ssnprintf_alloc(
+                "%s%s, \"%s\"", c->queries_num == 2 ? "queries" : "",
+                c->queries_num == 2 ? c->label + 5 : c->label, q->name);
+  if (label == NULL)
+    return -1;
+  sfree(c->label);
+  c->label = label;
   return 0;
 }
 
 static void query_reply(struct ubus_request *req, int type,
                         struct blob_attr *msg) {
+  ubus_call_t *c = req->priv;
+
   (void)type;
-  query_dispatch_reply(req->priv, msg);
+  for (size_t i = 0; i < c->queries_num; i++)
+    query_dispatch_reply(c->queries[i], msg);
 }
 
 /* Whether libubus saw the socket close. A send to a dead ubusd returns
@@ -925,42 +998,43 @@ static bool connection_lost(void) {
   return sock->eof;
 }
 
-/* Looks up q's object id on the current connection. Must hold ubus_lock. */
-static int query_lookup(ubus_query_t *q) {
+/* Looks up c's object id on the current connection. Must hold ubus_lock. */
+static int call_lookup(ubus_call_t *c) {
+  const ubus_query_t *q = c->queries[0];
   uint32_t id;
   int status = ubus_lookup_id(ubus_ctx, q->object, &id);
 
   if (status == 0) {
-    q->object_id = id;
-    q->object_conn = ubus_conn;
+    c->object_id = id;
+    c->object_conn = ubus_conn;
   }
   return status;
 }
 
-/* libubus completion callback of a query's call: the reply's data, if any,
- * was already dispatched by query_reply(). */
-static void query_complete(struct ubus_request *req, int status) {
-  ubus_query_t *q = req->priv;
-  q->in_flight = false;
-  q->last_status = status;
+/* libubus completion callback of a call: the reply's data, if any, was
+ * already dispatched by query_reply(). */
+static void call_complete(struct ubus_request *req, int status) {
+  ubus_call_t *c = req->priv;
+  c->in_flight = false;
+  c->last_status = status;
 }
 
-/* Drops q's call in flight, so its request is off libubus's list before the
+/* Drops c's call in flight, so its request is off libubus's list before the
  * request is reused, the connection is renewed or the context is freed. A
  * reply that still comes is ignored. Must hold ubus_lock. */
-static void query_drop(ubus_query_t *q) {
-  if (q->in_flight && ubus_ctx != NULL)
-    ubus_abort_request(ubus_ctx, &q->req);
-  q->in_flight = false;
+static void call_drop(ubus_call_t *c) {
+  if (c->in_flight && ubus_ctx != NULL)
+    ubus_abort_request(ubus_ctx, &c->req);
+  c->in_flight = false;
 }
 
-static void queries_drop_all(void) {
-  for (size_t i = 0; i < queries_num; i++)
-    query_drop(queries[i]);
+static void calls_drop_all(void) {
+  for (size_t i = 0; i < calls_num; i++)
+    call_drop(calls[i]);
 }
 
 /* Handles what ubusd has sent, waiting up to timeout_ms for something to
- * arrive: replies to calls in flight, of any query, are dispatched here.
+ * arrive: replies to calls in flight, of any call, are dispatched here.
  * On a closed socket libubus completes every call in flight. Must hold
  * ubus_lock. */
 static void ubus_receive(int timeout_ms) {
@@ -971,52 +1045,53 @@ static void ubus_receive(int timeout_ms) {
     ubus_handle_event(ubus_ctx);
 }
 
-/* Sends q's call without waiting for the reply. Must hold ubus_lock. */
-static int query_send(ubus_query_t *q) {
+/* Sends c without waiting for the reply. Must hold ubus_lock. */
+static int call_send(ubus_call_t *c) {
+  ubus_query_t *q = c->queries[0];
   struct blob_buf *args = &q->args;
-  struct ubus_request *req = &q->req;
+  struct ubus_request *req = &c->req;
   int status =
-      ubus_invoke_async(ubus_ctx, q->object_id, q->method, args->head, req);
+      ubus_invoke_async(ubus_ctx, c->object_id, q->method, args->head, req);
   if (status != 0)
     return status;
   req->data_cb = query_reply;
-  req->complete_cb = query_complete;
-  req->priv = q;
-  q->in_flight = true;
-  q->sent = cdtime();
+  req->complete_cb = call_complete;
+  req->priv = c;
+  c->in_flight = true;
+  c->sent = cdtime();
   ubus_complete_request_async(ubus_ctx, req);
   return 0;
 }
 
-/* Waits up to conf_timeout_ms for q's call to complete. Returns its status,
- * or QUERY_IN_FLIGHT if it has not answered yet. Must hold ubus_lock. */
-static int query_wait(ubus_query_t *q) {
+/* Waits up to conf_timeout_ms for c to complete. Returns its status, or
+ * CALL_IN_FLIGHT if it has not answered yet. Must hold ubus_lock. */
+static int call_wait(ubus_call_t *c) {
   cdtime_t end = cdtime() + MS_TO_CDTIME_T((uint64_t)conf_timeout_ms);
 
-  while (q->in_flight && !connection_lost()) {
+  while (c->in_flight && !connection_lost()) {
     cdtime_t now = cdtime();
     if (now >= end)
       break;
     ubus_receive((int)CDTIME_T_TO_MS(end - now) + 1);
   }
-  return q->in_flight ? QUERY_IN_FLIGHT : q->last_status;
+  return c->in_flight ? CALL_IN_FLIGHT : c->last_status;
 }
 
-/* Reads once for q. Must hold ubus_lock. Returns 0, UBUS_STATUS_* (with
+/* Reads once for c. Must hold ubus_lock. Returns 0, UBUS_STATUS_* (with
  * UBUS_STATUS_CONNECTION_FAILED whenever the connection is gone), or
- * QUERY_IN_FLIGHT when a call is still waiting for its reply.
+ * CALL_IN_FLIGHT when the call is still waiting for its reply.
  *
- * At most one call per query is in flight. A read first handles replies
- * that arrived since the last read (dispatching their values now, as the
- * newest), then sends nothing while q's call is still in flight; otherwise
- * it sends the next call and waits up to Timeout. A call that does not
- * answer in time stays in flight, so a service slower than the interval
- * gets one call per reply rather than one per interval.
+ * At most one call is in flight. A read first handles replies that arrived
+ * since the last read (dispatching their values now, as the newest), then
+ * sends nothing while c is still in flight; otherwise it sends the next
+ * call and waits up to Timeout. A call that does not answer in time stays
+ * in flight, so a service slower than the interval gets one call per reply
+ * rather than one per interval.
  *
  * The object id is looked up once and kept: ubus_lookup_id() has no
  * timeout. It is looked up again when the object is gone (it may have
  * restarted under a new id) and after a reconnect. */
-static int query_call(ubus_query_t *q) {
+static int call_read(ubus_call_t *c) {
   if (ubus_ctx == NULL) {
     ubus_ctx = ubus_connect(conf_socket);
     if (ubus_ctx == NULL)
@@ -1027,92 +1102,102 @@ static int query_call(ubus_query_t *q) {
   ubus_receive(0);
   if (connection_lost())
     return UBUS_STATUS_CONNECTION_FAILED;
-  if (q->in_flight) {
-    if (cdtime() - q->sent < IN_FLIGHT_MAX)
-      return QUERY_IN_FLIGHT;
-    query_drop(q);
+  if (c->in_flight) {
+    if (cdtime() - c->sent < IN_FLIGHT_MAX)
+      return CALL_IN_FLIGHT;
+    call_drop(c);
   }
 
   bool looked_up = false;
   int status = 0;
   for (int attempt = 0; attempt < 2; attempt++) {
-    if (q->object_conn != ubus_conn) {
-      status = query_lookup(q);
+    if (c->object_conn != ubus_conn) {
+      status = call_lookup(c);
       looked_up = true;
     }
     if (status == 0)
-      status = query_send(q);
+      status = call_send(c);
     if (status == 0)
-      status = query_wait(q);
+      status = call_wait(c);
     /* A cached id of an object that restarted: look it up and call again. */
     if (status != UBUS_STATUS_NOT_FOUND || looked_up || connection_lost())
       break;
-    q->object_conn = 0;
+    c->object_conn = 0;
   }
   return connection_lost() ? UBUS_STATUS_CONNECTION_FAILED : status;
 }
 
 static int ubus_plugin_read(user_data_t *ud) {
-  ubus_query_t *q = ud->data;
+  ubus_call_t *c = ud->data;
+  const ubus_query_t *q = c->queries[0];
   cdtime_t waited = 0;
   int status;
 
   pthread_mutex_lock(&ubus_lock);
-  status = query_call(q);
+  status = call_read(c);
   /* ubusd restarted or went away: libubus does not reconnect by itself
    * outside uloop. Drop the calls in flight, reconnect once and retry once
    * per interval. */
   if (status == UBUS_STATUS_CONNECTION_FAILED && ubus_ctx != NULL) {
-    queries_drop_all();
+    calls_drop_all();
     if (ubus_reconnect(ubus_ctx, conf_socket) == 0) {
       ubus_conn++;
-      status = query_call(q);
+      status = call_read(c);
     }
   }
-  if (status == QUERY_IN_FLIGHT)
-    waited = cdtime() - q->sent;
+  if (status == CALL_IN_FLIGHT)
+    waited = cdtime() - c->sent;
   pthread_mutex_unlock(&ubus_lock);
 
   if (status == 0)
-    c_release(LOG_INFO, &q->complaint, "ubus plugin: query \"%s\" recovered",
-              q->name);
-  else if (status == QUERY_IN_FLIGHT)
-    c_complain_once(LOG_WARNING, &q->complaint,
-                    "ubus plugin: query \"%s\": still waiting for the reply "
-                    "to the call of %s %s made %.1f s ago; not calling again "
-                    "until it answers",
-                    q->name, q->object, q->method, CDTIME_T_TO_DOUBLE(waited));
+    c_release(LOG_INFO, &c->complaint, "ubus plugin: %s recovered", c->label);
+  else if (status == CALL_IN_FLIGHT)
+    c_complain_once(LOG_WARNING, &c->complaint,
+                    "ubus plugin: %s: still waiting for the reply to the call "
+                    "of %s %s made %.1f s ago; not calling again until it "
+                    "answers",
+                    c->label, q->object, q->method, CDTIME_T_TO_DOUBLE(waited));
   else
-    c_complain_once(LOG_WARNING, &q->complaint,
-                    "ubus plugin: query \"%s\": calling %s %s failed: %s",
-                    q->name, q->object, q->method, ubus_strerror(status));
+    c_complain_once(LOG_WARNING, &c->complaint,
+                    "ubus plugin: %s: calling %s %s failed: %s", c->label,
+                    q->object, q->method, ubus_strerror(status));
   /* Always 0: a failing read callback is suspended by collectd for growing
    * periods, which would delay recovery after ubusd or the object return. */
   return 0;
 }
 
 static int ubus_plugin_init(void) {
-  size_t valid = 0;
-
   if (conf_failed)
     return -1;
 
   for (size_t i = 0; i < queries_num; i++) {
     ubus_query_t *q = queries[i];
-    char name[DATA_MAX_NAME_LEN];
 
     if (query_init(q) != 0) {
       ERROR("ubus plugin: query \"%s\" ignored", q->name);
       continue;
     }
-    snprintf(name, sizeof(name), "ubus-%s", q->name);
-    plugin_register_complex_read("ubus", name, ubus_plugin_read, q->interval,
-                                 &(user_data_t){.data = q});
-    valid++;
+    if (calls_add(q) != 0) {
+      ERROR("ubus plugin: out of memory");
+      return -1;
+    }
   }
-  if (valid == 0) {
+  if (calls_num == 0) {
     WARNING("ubus plugin: no valid <Query> configured");
     return 0;
+  }
+
+  for (size_t i = 0; i < calls_num; i++) {
+    ubus_call_t *c = calls[i];
+    const ubus_query_t *q = c->queries[0];
+    char name[DATA_MAX_NAME_LEN];
+
+    if (c->queries_num > 1)
+      INFO("ubus plugin: %s share one call of %s %s", c->label, q->object,
+           q->method);
+    snprintf(name, sizeof(name), "ubus-%s", q->name);
+    plugin_register_complex_read("ubus", name, ubus_plugin_read, q->interval,
+                                 &(user_data_t){.data = c});
   }
 
   pthread_mutex_lock(&ubus_lock);
@@ -1130,12 +1215,16 @@ static int ubus_plugin_init(void) {
 
 static int ubus_plugin_shutdown(void) {
   pthread_mutex_lock(&ubus_lock);
-  queries_drop_all();
+  calls_drop_all();
   if (ubus_ctx != NULL)
     ubus_free(ubus_ctx);
   ubus_ctx = NULL;
   pthread_mutex_unlock(&ubus_lock);
 
+  for (size_t i = 0; i < calls_num; i++)
+    call_free(calls[i]);
+  sfree(calls);
+  calls_num = 0;
   for (size_t i = 0; i < queries_num; i++)
     query_free(queries[i]);
   sfree(queries);

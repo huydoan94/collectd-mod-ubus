@@ -498,6 +498,85 @@ $basic_queries
 	alive
 }
 
+# Two queries asking the same call share it: one call per interval, both
+# dispatch, and an info line says so.
+case_shared_call() {
+	json reply.json '{"hostapd.phy1-ap0": {"aa:bb:cc:dd:ee:01": {"signal": -61, "measurements": [{"rssi": -55}]}}}'
+	start_ubusd
+	start_object test usteer "$dir/reply.json"
+	write_conf '  <Query "sta">
+    Object "usteer"
+    Method "get"
+    Path "*.*"
+    <Value>
+      Path "signal"
+      Type "signal_power"
+    </Value>
+  </Query>
+  <Query "lm">
+    Object "usteer"
+    Method "get"
+    Path "*.*"
+    <Value>
+      Path "measurements[*].rssi"
+      Type "signal_power"
+    </Value>
+  </Query>'
+	start monitor "$host/bin/ubus" -s "$dir/ubus.sock" monitor
+	start_collectd
+	sleep 8
+	stop monitor
+	calls=$(grep -c '^<-.*"method":"get"' "$dir/monitor.out")
+	[ "$calls" -ge 6 ] && [ "$calls" -le 9 ] ||
+		fail "$calls calls in 8 s at a 1 s interval (one shared call expected, not two)"
+	[ "$(csv_lines sta-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01 signal_power-signal)" -ge 5 ] ||
+		fail "sta not dispatched"
+	[ "$(csv_lines lm-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01-0 signal_power-rssi)" -ge 5 ] ||
+		fail "lm not dispatched"
+	[ "$(log_count info 'queries "sta", "lm" share one call of usteer get')" = 1 ] ||
+		fail "no info line about the shared call"
+	[ "$(grep -c '\[error\]' "$dir/collectd.log")" = 0 ] || fail "errors logged"
+	alive
+}
+
+# A slow shared call: one call per reply for the group, late replies feed
+# both queries, one warning naming both.
+case_shared_slow() {
+	json reply.json "$system_json"
+	start_ubusd
+	start_object slowobj slowobj "$dir/reply.json"
+	q='    Object "slowobj"
+    Method "slow"
+    Args "{\"ms\": 3000}"'
+	write_conf "  Timeout 300
+  <Query \"a\">
+$q
+    <Value>
+      Path \"uptime\"
+      Type \"uptime\"
+    </Value>
+  </Query>
+  <Query \"b\">
+$q
+    <Value>
+      Path \"memory.free\"
+      Type \"memory\"
+    </Value>
+  </Query>"
+	start monitor "$host/bin/ubus" -s "$dir/ubus.sock" monitor
+	start_collectd
+	sleep 16
+	stop monitor
+	calls=$(grep -c '^<-.*"method":"slow"' "$dir/monitor.out")
+	[ "$calls" -ge 3 ] && [ "$calls" -le 5 ] ||
+		fail "$calls calls in 16 s for two queries sharing a 3 s method"
+	[ "$(csv_lines a uptime)" -ge 3 ] && [ "$(csv_lines b memory-free)" -ge 3 ] ||
+		fail "late replies not dispatched to both: $(csv_lines a uptime), $(csv_lines b memory-free)"
+	[ "$(log_count warning 'queries "a", "b": still waiting')" = 1 ] ||
+		fail "expected 1 'still waiting' warning naming both"
+	alive
+}
+
 # bad CONF_BODY PATTERN: collectd -T must log an ERROR matching PATTERN.
 bad() {
 	write_conf "$1"
@@ -635,7 +714,7 @@ $q
   </Query>" 'Colour'
 }
 
-all="basic args brackets map object_missing object_restart ubusd_restart ubusd_late timeout slow_no_hammer reply_changes object_flapping ubusd_killed_mid_call ubusd_frozen bad_config"
+all="basic args brackets map shared_call shared_slow object_missing object_restart ubusd_restart ubusd_late timeout slow_no_hammer reply_changes object_flapping ubusd_killed_mid_call ubusd_frozen bad_config"
 [ ! -x "$tree/collectd" ] || [ ! -f "$tree/.libs/ubus.so" ] && {
 	echo "integration: CANNOT TEST: build with tools/host-collectd.sh first"
 	exit 1

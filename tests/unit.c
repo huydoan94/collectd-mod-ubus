@@ -832,6 +832,116 @@ static void mark_resolution(void) {
   queries_num = saved_num;
 }
 
+static void same_call_rules(void) {
+  ubus_query_t a = {.name = "a", .object = "usteer", .method = "get"};
+  ubus_query_t b = {.name = "b", .object = "usteer", .method = "get"};
+
+  blob_buf_init(&a.args, 0);
+  blob_buf_init(&b.args, 0);
+  a.interval = b.interval = TIME_T_TO_CDTIME_T(2);
+  EXPECT(query_same_call(&a, &b));
+  b.method = "other";
+  EXPECT(!query_same_call(&a, &b));
+  b.method = "get";
+  b.object = "usteer2";
+  EXPECT(!query_same_call(&a, &b));
+  b.object = "usteer";
+  b.interval = TIME_T_TO_CDTIME_T(3);
+  EXPECT(!query_same_call(&a, &b));
+  b.interval = a.interval;
+  EXPECT(query_args_set(&a, "{\"a\": 1}") == 0);
+  EXPECT(query_args_set(&b, "{\"a\": 2}") == 0);
+  EXPECT(!query_same_call(&a, &b));
+  EXPECT(query_args_set(&b, "{\"a\": 1}") == 0);
+  EXPECT(query_same_call(&a, &b));
+  EXPECT(query_args_set(&a, "{}") == 0);
+  blob_buf_init(&b.args, 0); /* no Args at all */
+  EXPECT(query_same_call(&a, &b));
+  blob_buf_free(&a.args);
+  blob_buf_free(&b.args);
+}
+
+static void calls_grouping(void) {
+  ubus_query_t q[4] = {
+      {.name = "sta", .object = "usteer", .method = "get"},
+      {.name = "other", .object = "usteer", .method = "local"},
+      {.name = "lm", .object = "usteer", .method = "get"},
+      {.name = "names", .object = "usteer", .method = "get"},
+  };
+
+  for (int i = 0; i < 4; i++) {
+    blob_buf_init(&q[i].args, 0);
+    q[i].interval = TIME_T_TO_CDTIME_T(1);
+    EXPECT(calls_add(&q[i]) == 0);
+  }
+  EXPECT(calls_num == 2);
+  if (calls_num == 2) {
+    EXPECT(calls[0]->queries_num == 3 && calls[0]->queries[1] == &q[2]);
+    EXPECT(strcmp(calls[0]->label, "queries \"sta\", \"lm\", \"names\"") == 0);
+    EXPECT(strcmp(calls[1]->label, "query \"other\"") == 0);
+  }
+  for (size_t i = 0; i < calls_num; i++)
+    call_free(calls[i]);
+  sfree(calls);
+  calls_num = 0;
+  for (int i = 0; i < 4; i++)
+    blob_buf_free(&q[i].args);
+}
+
+/* One reply of a shared call feeds every query of the call, in config
+ * order: a lookup before a query that marks with it names the series from
+ * the same reply. */
+static void shared_reply_dispatches_all(void) {
+  ubus_value_t nv[1], sv[1], mv[1];
+  ubus_query_t names = {.name = "names", .values = nv};
+  ubus_query_t sta = {.name = "sta", .values = sv};
+  ubus_query_t lm = {.name = "lm", .values = mv};
+  ubus_query_t *list[] = {&names, &sta, &lm};
+  ubus_call_t call = {.queries = list, .queries_num = 3};
+  struct blob_buf b = {0};
+
+  memset(nv, 0, sizeof(nv));
+  EXPECT(path_parse(&nv[0], "[\"hostapd.phy1-ap0\"].*.name", NULL, 0) == 0);
+  nv[0].name = strdup("name");
+  names.values_num = 1;
+  add_value(&sta, "*.*{names.name}.signal", "signal_power", "signal");
+  add_value(&lm, "*.*{names.name}.measurements[*].rssi", "signal_power",
+            "rssi");
+  ubus_query_t **saved = queries;
+  size_t saved_num = queries_num;
+  queries = list;
+  queries_num = 3;
+  EXPECT(value_marks_resolve(&sta, &sv[0]) == 0);
+  EXPECT(value_marks_resolve(&lm, &mv[0]) == 0);
+  queries = saved;
+  queries_num = saved_num;
+
+  blob_buf_init(&b, 0);
+  void *ap = blobmsg_open_table(&b, "hostapd.phy1-ap0");
+  void *t = blobmsg_open_table(&b, "aa:bb:cc:dd:ee:01");
+  blobmsg_add_string(&b, "name", "phone-1.lan");
+  blobmsg_add_u32(&b, "signal", (uint32_t)-61);
+  void *m = blobmsg_open_array(&b, "measurements");
+  void *e = blobmsg_open_table(&b, NULL);
+  blobmsg_add_u32(&b, "rssi", (uint32_t)-55);
+  blobmsg_close_table(&b, e);
+  blobmsg_close_array(&b, m);
+  blobmsg_close_table(&b, t);
+  blobmsg_close_table(&b, ap);
+
+  call.req.priv = &call;
+  stub_reset();
+  query_reply(&call.req, 0, b.head);
+  EXPECT(stub_dispatches_num == 2);
+  EXPECT(dispatched("sta-hostapd.phy1-ap0-phone-1.lan", -61));
+  EXPECT(dispatched("lm-hostapd.phy1-ap0-phone-1.lan-0", -55));
+
+  query_values_clear(&sta);
+  query_values_clear(&lm);
+  value_free(&nv[0]);
+  blob_buf_free(&b);
+}
+
 /* Reply shapes a service may send after an update, or by mistake: random
  * trees of tables, arrays and leaves of every blobmsg type, with keys that
  * collide with path syntax, read through random paths. Run under
@@ -1011,6 +1121,9 @@ int main(void) {
   root_and_leaf();
   lookup_rules();
   mark_resolution();
+  same_call_rules();
+  calls_grouping();
+  shared_reply_dispatches_all();
   fuzz_replies();
   if (unit_failures) {
     fprintf(stderr, "unit: %d failure(s)\n", unit_failures);
