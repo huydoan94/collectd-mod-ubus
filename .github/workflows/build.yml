@@ -243,22 +243,17 @@ jobs:
           (cd dist && sha256sum -- * > sha256sums)
           count=$(ls built | wc -l)
           cat > notes.md <<EOF
-          collectd and collectd-mod-ubus built from $TAG (${SHA:0:7}) for
-          **OpenWrt snapshot** on $count architectures, with the newest
-          openwrt/packages master at build time.
+          collectd and collectd-mod-ubus built from $TAG (${SHA:0:7}) for **OpenWrt snapshot** on $count architectures, with the newest openwrt/packages master at build time.
 
-          Install both packages of your architecture (\`apk --print-arch\` on the
-          router) from this release together:
+          Install both packages of your architecture (\`apk --print-arch\` on the router) from this release together:
 
           \`\`\`sh
           apk add --allow-untrusted ./<arch>_collectd-5*.apk ./<arch>_collectd-mod-ubus-*.apk
           \`\`\`
 
-          These are for snapshot firmware. On a release such as 25.12, build
-          with that release's SDK: https://github.com/$REPO#readme
+          These are for snapshot firmware. On a release such as 25.12, build with that release's SDK: https://github.com/$REPO#readme
 
-          \`sha256sums\` lists every file; \`0001-collectd-add-ubus-plugin.patch\`
-          previews the upstream commit to openwrt/packages.
+          \`sha256sums\` lists every file; \`0001-collectd-add-ubus-plugin.patch\` previews the upstream commit to openwrt/packages.
           EOF
           ls -l dist
 
