@@ -48,6 +48,12 @@ build/fake_object: tests/fake_object.c Makefile
 	@echo "  CC      $@"; $(CC) -std=gnu11 -Wall -Wextra -g -isystem $(HOST)/include \
 		-o $@ tests/fake_object.c $(UNIT_LIBS)
 
+# ucode tests: the module in ucode/ run by the host ucode (tools/host-deps.sh).
+.PHONY: ucode-test
+check: ucode-test
+ucode-test:
+	@LD_LIBRARY_PATH=$(HOST)/lib $(HOST)/bin/ucode -L $(abspath ucode) tests/ucode/run.uc
+
 .PHONY: integration
 check: integration
 integration:
