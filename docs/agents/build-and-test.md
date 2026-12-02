@@ -1,13 +1,20 @@
 # Build and test
 
-- `make check`: docs-size test, style check, unit tests, integration tests.
-- `tools/host-deps.sh`: fetches the pinned sources (hash-checked) and builds
-  them into `build/host`; collectd is configured in `build/collectd-5.12.0`.
+- `make check`: docs-size test, style check, C unit tests, ucode tests
+  (`make ucode-test`: `tests/ucode/` with the host ucode), strict build,
+  integration tests (host ubusd, rpcd with `ucode/rpcd/collectd-ubus`,
+  fake objects, collectd).
+- `tools/host-deps.sh`: fetches the pinned sources (hash-checked tarballs,
+  git commits as OpenWrt builds them: libubox, ubus, uci, ucode, rpcd) and
+  builds them into `build/host`; collectd is configured in
+  `build/collectd-5.12.0`. The host rpcd loads ucode scripts from
+  `build/host/share/rpcd/ucode` (compiled in); tests install the script and
+  module there. Unix socket paths must stay short (about 108 bytes).
 - Autotools, quilt and clang-format come from the OpenWrt SDK, used in
   place: `OPENWRT_SDK`, default `../openwrt-sdk/x86-sdk-snapshot` next to
   this repository. Its `feeds.conf` links the base feed and
   `build/openwrt-packages`; its `dl/` holds symlinks to source tarballs.
-- Strict local compile of `src/ubus.c` and `src/utils/ubus_path/ubus_path.c`:
+- Strict local compile of `src/ubus.c`:
   `-Wall -Wextra -Wpedantic -Wformat=2 -Wshadow -Wconversion -Werror`.
 - Unit tests and the host collectd build use
   `-fsanitize=address,undefined`; any report fails the run.

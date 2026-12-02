@@ -1,36 +1,52 @@
 # Architecture
 
-- `src/ubus.c` is the plugin; `src/utils/ubus_path/ubus_path.c` and `.h`
-  parse `Path` strings (dot keys plus jsonfilter's `@`, `["…"]`, `[N]`,
-  `[*]`; design `docs/superpowers/specs/2026-11-29-bracket-paths-design.md`;
-  marks `{query.lookup}` on `*`, leaf paths below a query `Path`; design
-  `docs/superpowers/specs/2026-12-01-root-paths-marks-shared-calls-design.md`)
-  into steps, with no ubus or collectd dependency. Both keep these paths in
-  collectd's source tree, into which `tools/gen-patch.sh` copies them
-  (collectd's layout for plugin helpers, like `src/utils/ovs/`).
-- Pure parts (reply walking, naming, number conversion) are separate
-  functions with no ubus or collectd side effects, so `tests/unit.c` can
-  `#include "../src/ubus.c"` and drive them with synthetic blobmsg replies;
-  `tests/unit_path.c` covers the path syntax and its error messages.
-- Each query's values form walk trees at init (`walk_part_t`): paths with
-  the same first steps share nodes, so a reply is walked once per query,
-  in reply order; a lookup is a part of its own, so tables change in config
-  order. The walk records the key each `*` matched; at dispatch, keys whose
-  `*` carries a mark are replaced with the name the lookup (`<Value NAME>`,
-  resolved at init to `ubus_value_t.marks`, a table sorted for binary
-  search) holds for them. Identifier parts other than the keys are made
-  once at init (`value_names_set()`).
-- Side effects: one shared `ubus_context` guarded by one mutex. Queries with
-  the same Object, Method, Args and interval form one `ubus_call_t` at
-  init: one collectd read callback per call, and its reply is read by every
-  query of the call in config order. Each call keeps its object id with
-  the connection it was looked up on (`ubus_conn`), and looks up again only
-  on "Not found" or after a reconnect: `ubus_lookup_id()` has no timeout.
-- Calls are asynchronous (`ubus_invoke_async()`), at most one in flight per
-  call; reads poll the ubus socket themselves (`ubus_receive()`), so a
-  late reply is dispatched by whichever read comes next. Requests are
-  aborted before reuse, before a reconnect and at shutdown. Design:
-  `docs/superpowers/specs/2026-11-29-one-call-in-flight-design.md`.
+Design of the current split: `docs/superpowers/specs/2026-12-02-rpcd-delegate-design.md`
+(the all-C version before it is on branch `legacy`, tag v0.1.0).
+
+- Two parts. `ucode/rpcd/collectd-ubus` is an rpcd ucode script publishing
+  ubus object `collectd.ubus` (one method, `read`); `ucode/collectd/ubus.uc`
+  (module `collectd.ubus`) holds its pure logic: the path syntax (dot keys,
+  or a JSON list of keys read by `json()`, marks `*{query.lookup}`,
+  leaf paths below a query `Path`), `prepare` (parses one path entry,
+  checks marks against the configured lookups and the lookup rules, and
+  sanitises the naming parts; an error message otherwise), and `apply`
+  (walks a reply in path order, refills lookup tables, applies marks,
+  returns `[index, plugin_instance, type_instance, number]`). A path entry
+  with a mistake gets `[index, message]` in `errors`, also on a failed
+  call. The
+  script calls targets with `ubus.defer` (never blocking rpcd), keeps the
+  lookup tables between reads, and serves local root only (not
+  `ubus_rpc_session` callers). Path syntax history:
+  `2026-11-29-bracket-paths-design.md`,
+  `2026-12-01-root-paths-marks-shared-calls-design.md`.
+- `src/ubus.c` is the collectd plugin: config (unchanged options), call
+  groups (same Object, Method, Args and interval form one `ubus_call_t`,
+  one read callback each), one `read` request per call
+  (`call_request_build()`: each path with its naming parts `base`, `type`,
+  `ti`, or its `lookup`; every configured lookup; `wait`; path index ->
+  query and value in `slots`), and `read_reply()` dispatching the values
+  and logging each error once: the query is dropped and the request
+  rebuilt without it. Two values with one series name are not detected
+  (collectd logs "Value too old"). Every reply attribute is validated
+  (`blobmsg_check_attr`).
+- Side effects: one shared `ubus_context` guarded by one mutex. Each call
+  keeps rpcd's object id with the connection it was looked up on
+  (`ubus_conn`) and looks up again only on "Not found" (rpcd restarted, or
+  a missing target) or after a reconnect: `ubus_lookup_id()` has no
+  timeout. A read is one synchronous `ubus_invoke()` of rpcd's `read`
+  with `Timeout`. The script keeps at most one call running per object,
+  method and args: a read joins a running call, and a reply that comes
+  after the caller's `wait` is kept and returned at once by the next read
+  with `late: true` (also for a read that joined an earlier read's call);
+  C logs recovery only for replies that are not late. ucode's deferred
+  calls time out after 30 s.
+- Tests: `tests/unit.c` includes `src/ubus.c` (request building, errors
+  dropping queries, reply dispatch, malformed and random replies under ASan);
+  `tests/ucode/` tests the module with the host ucode; `tests/
+  integration.sh` runs ubusd, rpcd (with the script), fake objects and
+  collectd on the host.
 - `collectd/build-glue.patch`: autotools, conf and pod changes in collectd's
-  tree. `openwrt/packages.patch`: `utils/collectd` Makefile, init handler
-  (`process_ubus`), UCI examples, `ubus.json`.
+  tree. `openwrt/packages.patch`: `utils/collectd` Makefile (deps, install
+  hook for the two ucode files, postinst restarting rpcd), init handler
+  (`process_ubus`), UCI examples, `ubus.json`; `tools/gen-patch.sh` adds
+  the patch and copies the ucode files.

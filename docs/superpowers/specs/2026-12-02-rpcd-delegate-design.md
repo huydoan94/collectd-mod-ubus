@@ -6,6 +6,17 @@ replace the C implementation on main ("you keep working on main and
 replace it"; the user keeps the all-C state on a branch "legacy", and
 tag v0.1.0 is the last all-C release); split A ("Go with your pick").
 
+Implementation notes (2026-12-02), where the code differs from the
+design below: there is no `check` method. `read` takes each path with its
+naming parts (`base`, `type`, `ti`) and every configured lookup, and
+returns `[index, plugin_instance, type_instance, number]` plus `errors:
+[[index, message]]`, also on a failed call; a path mistake is logged at
+the first read and drops its query, and two values with one series name
+are not detected. rpcd keeps at most one call running per object, method
+and args, and a reply that comes after the caller's wait is returned by
+the next read with `late: true`. A path is keys joined with dots or a
+JSON list of keys; jsonfilter's forms are not supported.
+
 ## Why
 
 An OpenWrt maintainer reviewing the plugin asked for the ubus side to

@@ -8,8 +8,10 @@
 # openwrt/BASE (with --any-base: at any commit, such as the newest master,
 # as long as openwrt/packages.patch still applies). The script writes
 # utils/collectd/patches/950-add-ubus-plugin.patch (git-am header, the
-# collectd build glue and the plugin sources, in the form quilt refresh writes) and applies openwrt/packages.patch
-# (Makefile, init handler, UCI examples, plugin JSON). It commits nothing.
+# collectd build glue and the plugin sources, in the form quilt refresh writes), applies openwrt/packages.patch
+# (Makefile, init handler, UCI examples, plugin JSON) and copies the rpcd
+# script and ucode module from ucode/ into utils/collectd/files/usr/share/.
+# It commits nothing.
 # --signoff adds "Signed-off-by" with the author: only the author passes it.
 set -eu
 
@@ -44,7 +46,7 @@ git -C "$checkout" apply --check "$repo/openwrt/packages.patch"
 
 out=$checkout/utils/collectd/patches/950-add-ubus-plugin.patch
 # The plugin's own files, in the order quilt lists them (sorted by path).
-plugin_files="src/ubus.c src/utils/ubus_path/ubus_path.c src/utils/ubus_path/ubus_path.h"
+plugin_files="src/ubus.c"
 {
 	printf 'From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\n'
 	printf 'From: %s\n' "$author"
@@ -66,4 +68,10 @@ plugin_files="src/ubus.c src/utils/ubus_path/ubus_path.c src/utils/ubus_path/ubu
 } >"$out"
 
 git -C "$checkout" apply "$repo/openwrt/packages.patch"
-echo "gen-patch: wrote ${out#"$checkout"/} and applied openwrt/packages.patch"
+
+# The rpcd script and its ucode module, installed by collectd-mod-ubus.
+files=$checkout/utils/collectd/files/usr/share
+mkdir -p "$files/rpcd/ucode" "$files/ucode/collectd"
+cp "$repo/ucode/rpcd/collectd-ubus" "$files/rpcd/ucode/collectd-ubus"
+cp "$repo/ucode/collectd/ubus.uc" "$files/ucode/collectd/ubus.uc"
+echo "gen-patch: wrote ${out#"$checkout"/}, applied openwrt/packages.patch, copied the ucode files"

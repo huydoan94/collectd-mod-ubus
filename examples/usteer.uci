@@ -23,8 +23,9 @@ config ubus_query 'usteer'
 #	option interval '60'
 #	list lookup '*.name name'
 
-# Only one access point: its name contains a dot, so it goes in brackets.
+# Only one access point: its name contains a dot, so the path is a JSON
+# list (no spaces: UCI splits the line at spaces).
 #config ubus_query 'usteer_5g'
 #	option object 'usteer'
 #	option method 'connected_clients'
-#	list value '["hostapd.phy1-ap0"].*.signal signal_power'
+#	list value '["hostapd.phy1-ap0","*","signal"] signal_power'

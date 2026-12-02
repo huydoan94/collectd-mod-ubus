@@ -25,8 +25,9 @@ maintainer's.
 - Failure handling (host, `make check`): reply changing shape, object
   flapping, ubusd killed mid-call, ubusd frozen; a randomized reply test
   under ASan. Object ids are cached, so a frozen ubusd costs a timeout.
-  One call in flight per query: a method slower than the interval gets one
-  call per reply (host: 4 calls in 16 s to a 3 s method at 1 s interval).
+  One call running per object, method and args, kept by rpcd: a method
+  slower than the interval gets one call per reply (host: 3-5 calls in 16 s
+  to a 3 s method at 1 s interval).
 - Known limit: `ubus_lookup_id()` and connecting have no timeout in libubus;
   they now run only at the first read, after a reconnect or "Not found".
 - Deferred minors: queries share one lock, so slow queries can make others

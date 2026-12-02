@@ -28,6 +28,7 @@ on:
     tags: ['v*']
     paths:
       - 'src/**'
+      - 'ucode/**'
       - 'collectd/**'
       - 'openwrt/**'
       - 'tools/gen-patch.sh'
@@ -36,6 +37,7 @@ on:
   pull_request:
     paths:
       - 'src/**'
+      - 'ucode/**'
       - 'collectd/**'
       - 'openwrt/**'
       - 'tools/gen-patch.sh'

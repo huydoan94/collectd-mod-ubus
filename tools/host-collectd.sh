@@ -75,7 +75,7 @@ if [ "$(cat "$tree/.glue-stamp" 2>/dev/null)" != "$stamp" ]; then
 fi
 
 # The plugin's sources; copied only when changed so make rebuilds only them.
-for f in src/ubus.c src/utils/ubus_path/ubus_path.c src/utils/ubus_path/ubus_path.h; do
+for f in src/ubus.c; do
 	mkdir -p "$tree/$(dirname "$f")"
 	cmp -s "$repo/$f" "$tree/$f" || cp "$repo/$f" "$tree/$f"
 done

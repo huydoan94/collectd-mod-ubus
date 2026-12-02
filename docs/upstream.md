@@ -48,10 +48,17 @@ To copy into the pull request (adapt the tested list to your own runs):
 > be collected by configuration alone (system info, network.device
 > status, dnsmasq metrics, usteer clients, ...).
 >
-> - `patches/950-add-ubus-plugin.patch`: the plugin (`src/ubus.c` and a
->   path parser in `src/utils/ubus_path/`, MIT) and its build glue.
->   OpenWrt-only, like iwinfo and dhcpleases.
-> - `Makefile`: new collectd-mod-ubus (libubus, libubox, libblobmsg-json).
+> - `patches/950-add-ubus-plugin.patch`: the collectd plugin (`src/ubus.c`,
+>   MIT) and its build glue. OpenWrt-only, like iwinfo and dhcpleases.
+> - `files/usr/share/rpcd/ucode/collectd-ubus` and
+>   `files/usr/share/ucode/collectd/ubus.uc`: an rpcd ucode script
+>   publishing `collectd.ubus`, which calls the objects (deferred, so rpcd
+>   never waits), applies the paths and lookups, and returns numbers; the
+>   C side keeps config, call scheduling and dispatch. Only local root
+>   (collectd) may call it.
+> - `Makefile`: new collectd-mod-ubus (libubus, libubox, libblobmsg-json,
+>   rpcd, rpcd-mod-ucode, ucode-mod-ubus); an install hook in BuildPlugin
+>   for the two ucode files; postinst restarts rpcd.
 > - `collectd.init`: `ubus_query` UCI sections become `<Query>` blocks;
 >   `collectd.uci`: commented examples.
 >
@@ -60,7 +67,7 @@ To copy into the pull request (adapt the tested list to your own runs):
 > each series by the keys it matched. A query can name keys with strings
 > from another call, for example MAC addresses with host names from
 > `luci-rpc getHostHints`: `option path '*.*{names.name}'`. Queries asking
-> the same call share it; a slow object gets at most one call in flight.
+> the same call share it; a slow object gets at most one call running.
 >
 > ```
 > config plugin 'ubus'

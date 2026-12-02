@@ -1,15 +1,12 @@
 --- a/Makefile.am
 +++ b/Makefile.am
-@@ -2157,6 +2157,16 @@ ubi_la_LDFLAGS = $(PLUGIN_LDFLAGS)
+@@ -2157,6 +2157,13 @@ ubi_la_LDFLAGS = $(PLUGIN_LDFLAGS)
  ubi_la_LIBADD = libignorelist.la
  endif
  
 +if BUILD_PLUGIN_UBUS
 +pkglib_LTLIBRARIES += ubus.la
-+ubus_la_SOURCES = \
-+	src/ubus.c \
-+	src/utils/ubus_path/ubus_path.c \
-+	src/utils/ubus_path/ubus_path.h
++ubus_la_SOURCES = src/ubus.c
 +ubus_la_LDFLAGS = $(PLUGIN_LDFLAGS)
 +ubus_la_LIBADD = -lubus -lblobmsg_json -lubox
 +endif
@@ -118,7 +115,7 @@
  #	SocketGroup "collectd"
 --- a/src/collectd.conf.pod
 +++ b/src/collectd.conf.pod
-@@ -10043,6 +10043,150 @@ matched.
+@@ -10043,6 +10043,148 @@ matched.
  
  =back
  
@@ -204,24 +201,22 @@
 +=item B<Path> I<Key.Key...>
 +
 +Keys from the top of the reply to a number, separated by dots; array elements
-+are selected by index (C<clients.0.signal>). A key that contains a dot or a
-+C<[> is written in brackets and quotes, as with B<jsonfilter>:
-+C<Path "[\"hostapd.phy1-ap0\"].*.signal">. B<jsonfilter>'s C<@.> prefix,
-+C<[0]> and C<[*]> work too; its filters and unions do not. A key may be
++are selected by index (C<clients.0.signal>). For keys that contain a dot,
++C<[>, C<]>, C<{> or C<}>, the path is a JSON list of keys instead:
++C<Path "[\"hostapd.phy1-ap0\",\"*\",\"signal\"]">. A key may be
 +B<*>: it matches every key of a table, or every element of an array, at that
 +level, and the matched key is appended to the plugin instance
 +(C<radio-phy0>). With several B<*>, every matched key is appended, in path
 +order (C<usteer-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01> for C<*.*.signal>).
 +Strings, tables and missing fields are skipped. Required unless the query
-+has a B<Path>; then it may not start with C<@> or C<$>.
++has a B<Path>.
 +
 +A mark B<{>I<Query>B<.>I<Name>B<}> right after a B<*> replaces the key that
 +B<*> matched with a name from the lookup I<Name> of query I<Query>, compared
 +ignoring case; keys without a name stay. Example:
 +C<*.*{names.name}.signal> names each client by its host name. Several B<*>
-+can carry marks. The reference is split at its last dot. A B<{> ends a key
-+like a dot; a key containing one is written in brackets (C<["a{b"]>), and a
-+mark after anything but B<*> is an error.
++can carry marks. The reference is split at its last dot. In a JSON list, a
++mark is the key C<"*{names.name}">.
 +
 +=item B<Type> I<Type>
 +
@@ -263,8 +258,8 @@
 +Queries with the same B<Object>, B<Method>, B<Args> and interval share one
 +call: the method is called once per interval and every one of them reads the
 +reply. Characters other than letters, digits, C<.>, C<_> and C<-> in
-+instances are replaced with C<_>. Two values of one query that would always
-+get the same name are a configuration error.
++instances are replaced with C<_>. Give each value its own name: two values
++with the same name collide.
 +
  =head2 Plugin C<unixsock>
  
