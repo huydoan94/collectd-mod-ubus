@@ -1,7 +1,9 @@
 #!/bin/sh
 # host-deps.sh: fetches the pinned sources and builds them for the host.
-# Output: build/host/{include,lib,sbin} (json-c, libubox, libblobmsg_json,
-# libubus, ubusd) and a configured, built collectd in build/collectd-5.12.0.
+# Output: build/host/{bin,include,lib,sbin,share} (json-c, libubox,
+# libblobmsg_json, libubus, ubusd, uci, ucode with its ubus, uloop and fs
+# modules, rpcd with its ucode plugin) and a configured, built collectd in
+# build/collectd-5.12.0. Commits are those OpenWrt builds.
 # Full output goes to build/host-deps.log; VERBOSE=1 shows it.
 # Usage: sh tools/host-deps.sh    (a second run does nothing already done)
 set -eu
@@ -24,6 +26,12 @@ libubox_commit=184418767364cacbab01525b533a8717d5e117e1
 libubox_url=https://git.openwrt.org/project/libubox.git
 ubus_commit=db20eff5535fe3126c05dc0edc029caf0e82fe10
 ubus_url=https://git.openwrt.org/project/ubus.git
+uci_commit=66127cd76c5d0bd46d5a90302cc6110f53a4e2f8
+uci_url=https://git.openwrt.org/project/uci.git
+ucode_commit=dfc64d41fd720163ac21d9feb9cb224d1a80fd75
+ucode_url=https://github.com/ucode-lang/ucode.git
+rpcd_commit=469d7852316ef692805396d8af744ec43604b842
+rpcd_url=https://git.openwrt.org/project/rpcd.git
 
 sanitize="-g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined"
 
@@ -91,6 +99,29 @@ if [ ! -f "$prefix/sbin/ubusd" ]; then
 	step "ubus ${ubus_commit%"${ubus_commit#???????}"}"
 	checkout "$ubus_url" ubus "$ubus_commit"
 	cmake_build "$build/src/ubus" "$build/src/ubus" -DBUILD_LUA=OFF -DBUILD_EXAMPLES=OFF
+fi
+
+if [ ! -f "$prefix/lib/libuci.so" ]; then
+	step "uci ${uci_commit%"${uci_commit#???????}"}"
+	checkout "$uci_url" uci "$uci_commit"
+	cmake_build "$build/src/uci" "$build/obj/uci" -DBUILD_LUA=OFF -DBUILD_STATIC=OFF
+fi
+
+if [ ! -x "$prefix/bin/ucode" ]; then
+	step "ucode ${ucode_commit%"${ucode_commit#???????}"}"
+	checkout "$ucode_url" ucode "$ucode_commit"
+	cmake_build "$build/src/ucode" "$build/obj/ucode" -DBUILD_OPTIMIZE_SIZE=OFF \
+		-DUBUS_SUPPORT=ON -DULOOP_SUPPORT=ON -DFS_SUPPORT=ON -DUCI_SUPPORT=OFF \
+		-DNL80211_SUPPORT=OFF -DRTNL_SUPPORT=OFF -DFFI_SUPPORT=OFF \
+		-DZLIB_SUPPORT=OFF -DDIGEST_SUPPORT=OFF -DSOCKET_SUPPORT=OFF \
+		-DSERIAL_SUPPORT=OFF -DRESOLV_SUPPORT=OFF
+fi
+
+if [ ! -x "$prefix/sbin/rpcd" ]; then
+	step "rpcd ${rpcd_commit%"${rpcd_commit#???????}"}"
+	checkout "$rpcd_url" rpcd "$rpcd_commit"
+	cmake_build "$build/src/rpcd" "$build/obj/rpcd" -DFILE_SUPPORT=OFF \
+		-DIWINFO_SUPPORT=OFF -DRPCSYS_SUPPORT=OFF -DUCODE_SUPPORT=ON
 fi
 
 cd_dir=$build/collectd-$collectd_version
