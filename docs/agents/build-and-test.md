@@ -12,3 +12,19 @@
 - Unit tests and the host collectd build use
   `-fsanitize=address,undefined`; any report fails the run.
 - Long jobs: `sh tools/run-bg.sh LOG CMD…`, then `sh tools/wait-for.sh LOG`.
+- CI: `.github/workflows/build.yml` applies the change with
+  `tools/gen-patch.sh` to openwrt/packages master (`--any-base`) and to
+  `openwrt/BASE`, and builds in the newest snapshot SDK images (pushes
+  and pull requests touching src/, collectd/, openwrt/, the two build
+  scripts or the workflow: x86_64, aarch64_cortex-a53, mips_24kc,
+  arm_cortex-a9_vfpv3-d16; tags and manual runs: every architecture from
+  OpenWrt's `dump-target-info.pl`; a tag `v*` then publishes a release)
+  with only
+  collectd and collectd-mod-ubus selected (`tools/ci-sdk-build.sh`;
+  selecting every module builds perl, protobuf, … for most of an hour),
+  plus upstream's refresh check and shfmt on the functions we add to
+  `collectd.init` (upstream's file is not shfmt-clean as a whole). The
+  SDK archive is cached between runs (keyed by its checksum), and a
+  download slower than 500 KB/s for 20 s is stopped and resumed, up to
+  40 times. It does not run `make check`. Upstream steps:
+  `docs/upstream.md`.

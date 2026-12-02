@@ -1,0 +1,279 @@
+# SPDX-License-Identifier: MIT
+#
+# Builds collectd-mod-ubus in the newest snapshot SDK (the images
+# openwrt/packages' own CI uses), with only collectd and collectd-mod-ubus
+# selected, and runs upstream's patch-refresh and shfmt checks
+# (tools/ci-sdk-build.sh). The change is applied
+# with tools/gen-patch.sh to the newest openwrt/packages master (what an
+# upstream pull request is based on) and, on x86_64, to the pinned commit in
+# openwrt/BASE, so a failure can be told apart: plugin or upstream drift.
+#
+# Each build keeps the built packages and the openwrt/packages commit as a
+# patch (upstream/0001-*.patch, placeholder author, no Signed-off-by) to
+# preview the upstream change.
+#
+# Pushes and pull requests that change the plugin, its build glue or
+# packaging, or this build build four architectures for quick feedback. A
+# tag v* and a manual run build every architecture OpenWrt has; a tag then
+# publishes a release with the packages of every architecture, only if all
+# of them built.
+name: Build
+
+on:
+  # Builds are costly, so pushes and pull requests build only when
+  # something that goes into the packages changes. GitHub does not apply
+  # path filters to tag pushes: every tag v* builds.
+  push:
+    branches: ['**']
+    tags: ['v*']
+    paths:
+      - 'src/**'
+      - 'collectd/**'
+      - 'openwrt/**'
+      - 'tools/gen-patch.sh'
+      - 'tools/ci-sdk-build.sh'
+      - '.github/workflows/build.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'collectd/**'
+      - 'openwrt/**'
+      - 'tools/gen-patch.sh'
+      - 'tools/ci-sdk-build.sh'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  architectures:
+    name: Choose architectures
+    runs-on: ubuntu-latest
+    outputs:
+      include: ${{ steps.list.outputs.include }}
+    env:
+      FULL: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
+    steps:
+      - name: Check out OpenWrt's target list
+        if: env.FULL == 'true'
+        uses: actions/checkout@v5
+        with:
+          repository: openwrt/openwrt
+          path: openwrt
+          fetch-depth: 1
+
+      - name: List the architectures
+        id: list
+        run: |
+          set -eu
+          if [ "$FULL" = true ]; then
+            arches=$(cd openwrt && perl scripts/dump-target-info.pl architectures |
+              awk '{ print $1 }' | sort -u)
+          else
+            arches="x86_64 aarch64_cortex-a53 mips_24kc arm_cortex-a9_vfpv3-d16"
+          fi
+          include=$(printf '%s\n' $arches | jq -R -s -c '
+            split("\n") | map(select(length > 0))
+            | map({arch: ., packages: "master"})
+            + [{arch: "x86_64", packages: "pinned"}]')
+          jq -e 'length > 1' <<< "$include" > /dev/null
+          echo "$include" | jq -r '.[] | "\(.arch) (packages \(.packages))"'
+          echo "include=$include" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.arch }}, packages ${{ matrix.packages }}
+    needs: architectures
+    runs-on: ubuntu-latest
+    # A normal job takes about 6 minutes; a stuck SDK download from a slow
+    # mirror should not hold a runner for hours.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.architectures.outputs.include) }}
+    steps:
+      - name: Check out the plugin
+        uses: actions/checkout@v5
+        with:
+          path: plugin
+
+      - name: Choose the openwrt/packages commit
+        id: base
+        run: |
+          if [ "${{ matrix.packages }}" = pinned ]; then
+            echo "ref=$(cat plugin/openwrt/BASE)" >> "$GITHUB_OUTPUT"
+            echo "flags=" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=master" >> "$GITHUB_OUTPUT"
+            echo "flags=--any-base" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out openwrt/packages
+        uses: actions/checkout@v5
+        with:
+          repository: openwrt/packages
+          ref: ${{ steps.base.outputs.ref }}
+          path: packages
+
+      - name: Apply the change with tools/gen-patch.sh
+        run: |
+          git -C packages log -1 --format='openwrt/packages at %H (%cs)'
+          sh plugin/tools/gen-patch.sh ${{ steps.base.outputs.flags }} \
+            --author "collectd-mod-ubus CI <ci@example.invalid>" packages
+          # Committed, so the SDK's refresh and shfmt checks compare
+          # against it, as for a pull request.
+          git -C packages add -A utils/collectd
+          git -C packages -c user.name="collectd-mod-ubus CI" \
+            -c user.email=ci@example.invalid \
+            commit -q -m "collectd: add ubus plugin"
+          git -C packages format-patch -1 -o "$GITHUB_WORKSPACE/upstream"
+          mkdir -p artifacts
+
+      - name: Check our part of collectd.init with shfmt
+        run: |
+          # Upstream's collectd.init is not shfmt-clean as a whole, and the
+          # ubus) branch follows its case style; the functions we add
+          # (ubus_quote .. process_ubus) must be.
+          sudo apt-get install -y -qq shfmt >/dev/null
+          init=packages/utils/collectd/files/collectd.init
+          awk '/^# Quotes a value for collectd.conf/ { f = 1 }
+            /^process_plugins\(\) *\{/ { f = 0 } f' "$init" |
+            sed '${/^$/d}' >ubus-init.sh
+          [ -s ubus-init.sh ] || { echo "ubus part of collectd.init not found" >&2; exit 1; }
+          grep -c '^process_ubus' ubus-init.sh
+          shfmt -d -sr -s ubus-init.sh
+
+      - name: Find the snapshot SDK archive
+        id: sdk
+        env:
+          IMAGE: ghcr.io/openwrt/sdk:${{ matrix.arch }}-master
+        run: |
+          # The image names its SDK (TARGET, DOWNLOAD_FILE); the archive's
+          # checksum keys the cache, so a new snapshot is downloaded once.
+          docker pull -q "$IMAGE"
+          target=$(docker run --rm "$IMAGE" printenv TARGET)
+          pattern=$(docker run --rm "$IMAGE" printenv DOWNLOAD_FILE)
+          vpath=$(docker run --rm "$IMAGE" printenv VERSION_PATH || true)
+          sums=$(curl -fsSL --retry 5 --retry-all-errors \
+            "https://downloads.openwrt.org/${vpath:-snapshots}/targets/$target/sha256sums")
+          sha=$(printf '%s\n' "$sums" | grep "$pattern" | head -n 1 | cut -d ' ' -f 1)
+          echo "SDK for $target: ${sha:-not found}"
+          echo "sha=${sha:-none}" >> "$GITHUB_OUTPUT"
+          mkdir -p sdk-cache
+
+      - name: Restore the SDK archive
+        uses: actions/cache@v4
+        with:
+          path: sdk-cache
+          key: sdk-${{ matrix.arch }}-${{ steps.sdk.outputs.sha }}
+
+      - name: Build collectd in the snapshot SDK
+        env:
+          IMAGE: ghcr.io/openwrt/sdk:${{ matrix.arch }}-master
+        run: |
+          # The SDK runs as uid 1000.
+          sudo chown -R 1000:1000 packages artifacts sdk-cache
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/packages:/feed" \
+            -v "$GITHUB_WORKSPACE/artifacts:/artifacts" \
+            -v "$GITHUB_WORKSPACE/sdk-cache:/cache" \
+            -v "$GITHUB_WORKSPACE/plugin/tools/ci-sdk-build.sh:/ci-sdk-build.sh:ro" \
+            "$IMAGE" sh /ci-sdk-build.sh
+
+      - name: Give the files back to the runner
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" packages artifacts sdk-cache
+
+      - name: Check that collectd-mod-ubus was built
+        run: |
+          set -- artifacts/collectd-mod-ubus*
+          [ -f "$1" ] || { echo "collectd-mod-ubus was not built" >&2; exit 1; }
+          {
+            echo "### ${{ matrix.arch }}, packages ${{ matrix.packages }}"
+            echo '```'
+            sha256sum artifacts/collectd-5* "$@"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the packages and the upstream patch
+        uses: actions/upload-artifact@v4
+        with:
+          name: collectd-${{ matrix.arch }}-${{ matrix.packages }}
+          path: |
+            artifacts/collectd*
+            upstream/*.patch
+          if-no-files-found: error
+
+  release:
+    name: Publish the release
+    needs: build
+    # Only a tag; needs: build means every architecture built.
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download the packages of every architecture
+        uses: actions/download-artifact@v4
+        with:
+          pattern: collectd-*-master
+          path: built
+
+      - name: Collect the release files
+        env:
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          mkdir dist
+          for dir in built/collectd-*-master; do
+            arch=${dir#built/collectd-}
+            arch=${arch%-master}
+            for f in "$dir"/artifacts/collectd*; do
+              cp "$f" "dist/${arch}_${f##*/}"
+            done
+          done
+          cp built/collectd-x86_64-master/upstream/*.patch dist/
+          (cd dist && sha256sum -- * > sha256sums)
+          count=$(ls built | wc -l)
+          cat > notes.md <<EOF
+          collectd and collectd-mod-ubus built from $TAG (${SHA:0:7}) for
+          **OpenWrt snapshot** on $count architectures, with the newest
+          openwrt/packages master at build time.
+
+          Install both packages of your architecture (\`apk --print-arch\` on the
+          router) from this release together:
+
+          \`\`\`sh
+          apk add --allow-untrusted ./<arch>_collectd-5*.apk ./<arch>_collectd-mod-ubus-*.apk
+          \`\`\`
+
+          These are for snapshot firmware. On a release such as 25.12, build
+          with that release's SDK: https://github.com/$REPO#readme
+
+          \`sha256sums\` lists every file; \`0001-collectd-add-ubus-plugin.patch\`
+          previews the upstream commit to openwrt/packages.
+          EOF
+          ls -l dist
+
+      # GitHub's own gh CLI, so no third-party action gets the write token.
+      # A rerun of the same tag replaces the files.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber -R "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --notes-file notes.md -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" dist/* --title "$TAG" --notes-file notes.md \
+              --verify-tag -R "$GITHUB_REPOSITORY"
+          fi
