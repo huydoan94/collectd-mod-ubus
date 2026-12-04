@@ -37,7 +37,7 @@ index daae23a..abcd04c 100644
 +exit 0
 +endef
 +
-+$(eval $(call BuildPlugin,ubus,ubus method values input,ubus,+PACKAGE_collectd-mod-ubus:libubus +PACKAGE_collectd-mod-ubus:libubox +PACKAGE_collectd-mod-ubus:libblobmsg-json +PACKAGE_collectd-mod-ubus:rpcd +PACKAGE_collectd-mod-ubus:rpcd-mod-ucode +PACKAGE_collectd-mod-ubus:ucode-mod-ubus +PACKAGE_collectd-mod-ubus:ucode-mod-uloop))
++$(eval $(call BuildPlugin,ubus,ubus method values input,ubus,+PACKAGE_collectd-mod-ubus:libubus +PACKAGE_collectd-mod-ubus:libubox +PACKAGE_collectd-mod-ubus:libblobmsg-json +PACKAGE_collectd-mod-ubus:rpcd +PACKAGE_collectd-mod-ubus:rpcd-mod-ucode +PACKAGE_collectd-mod-ubus:ucode-mod-ubus +PACKAGE_collectd-mod-ubus:ucode-mod-uloop +PACKAGE_collectd-mod-ubus:ucode-mod-log))
  $(eval $(call BuildPlugin,unixsock,unix socket output,unixsock,))
  $(eval $(call BuildPlugin,uptime,uptime status input,uptime,))
  $(eval $(call BuildPlugin,users,user logged in status input,users,))

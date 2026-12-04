@@ -58,8 +58,9 @@ To copy into the pull request (adapt the tested list to your own runs):
 >   scheduling and dispatch. Only local root
 >   (collectd) may call it.
 > - `Makefile`: new collectd-mod-ubus (libubus, libubox, libblobmsg-json,
->   rpcd, rpcd-mod-ucode, ucode-mod-ubus, ucode-mod-uloop); an install hook in BuildPlugin
->   for the two ucode files; postinst restarts rpcd.
+>   rpcd, rpcd-mod-ucode, ucode-mod-ubus, ucode-mod-uloop, ucode-mod-log); an
+>   install hook in BuildPlugin for the two ucode files; postinst restarts
+>   rpcd.
 > - `collectd.init`: `ubus_query` UCI sections become `<Query>` blocks;
 >   `collectd.uci`: commented examples.
 >

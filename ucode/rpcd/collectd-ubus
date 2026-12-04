@@ -13,11 +13,13 @@
 
 import { connect, error, guard as ubus_guard } from 'ubus';
 import { timer, guard as uloop_guard } from 'uloop';
+import { syslog, LOG_ERR } from 'log';
 import { prepare, apply, caller_allowed } from 'collectd.ubus';
 
 // Without a guard, an exception in a callback ends rpcd's loop.
 function report(e) {
-	warn(`collectd.ubus: ${e?.message}\n${e?.stacktrace?.[0]?.context ?? ''}\n`);
+	let at = e?.stacktrace?.[0];
+	syslog(LOG_ERR, '%s', `collectd.ubus: ${e?.type ?? 'Exception'}: ${e?.message} (${at?.filename ?? '?'}:${at?.line ?? '?'})`);
 }
 ubus_guard(report);
 uloop_guard(report);

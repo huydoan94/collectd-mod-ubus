@@ -41,7 +41,7 @@ from the official feed keep working alongside.
 
 The plugin works through rpcd, OpenWrt's ubus helper that LuCI also uses,
 so it needs rpcd's ucode support (`rpcd-mod-ucode`, `ucode-mod-ubus`,
-`ucode-mod-uloop`);
+`ucode-mod-uloop`, `ucode-mod-log`);
 apk installs them from the official feed by itself. Installing restarts
 rpcd once, which signs out anyone logged in to LuCI.
 

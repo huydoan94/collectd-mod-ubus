@@ -54,6 +54,7 @@ function fake() {
 	};
 	f.error = () => f.err;
 	global.fake_uloop = { timers: [] };
+	global.fake_log = [];
 	return global.fake_ubus = f;
 }
 
@@ -237,19 +238,18 @@ eq('ubusd back', read(request(read_args([ usteer() ]))), 1);
 f = fake(); read = load();
 eq('ubus guard set', type(f.guard), 'function');
 eq('uloop guard set', type(global.fake_uloop.guard), 'function');
-let warned = [];
-scope.warn = (m) => push(warned, m);
 r = request(read_args([ usteer() ]));
 r.reply = () => die('reply failed');
 read(r);
 f.defers[0].done(0, { x: 1 });
-eq('reply callback exception reported', match(warned[0], /^collectd.ubus: reply failed\n/) != null, true);
+eq('reply callback exception to syslog', [ global.fake_log[0][0],
+   match(global.fake_log[0][1], /^collectd\.ubus: Error: reply failed \(.*test_rpcd\.uc:[0-9]+\)$/) != null ], [ 3, true ]);
 r = request(read_args([ usteer() ]));
 r.reply = () => die('reply failed at the deadline');
 read(r);
 fire();
-eq('timer callback exception reported', match(warned[1], /^collectd.ubus: reply failed at the deadline\n/) != null, true);
-delete scope.warn;
+eq('timer callback exception to syslog', [ global.fake_log[1][0],
+   match(global.fake_log[1][1], /^collectd\.ubus: Error: reply failed at the deadline \(.*test_rpcd\.uc:[0-9]+\)$/) != null ], [ 3, true ]);
 f.defers[1].done(0, { x: 2 });
 eq('then a kept reply, late', read(request(read_args([ usteer() ]))),
    { values: [ [ 0, 'q', 'x', 2 ] ], calls: [ [ 0, true ] ] });
@@ -260,3 +260,4 @@ eq('and a new call', r.replies, [ [ { values: [ [ 0, 'q', 'x', 3 ] ], calls: [ [
 
 delete global.fake_ubus;
 delete global.fake_uloop;
+delete global.fake_log;
