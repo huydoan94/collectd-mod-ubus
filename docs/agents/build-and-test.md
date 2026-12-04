@@ -1,7 +1,11 @@
 # Build and test
 
-- `make check`: docs-size test, style check, C unit tests, ucode tests
-  (`make ucode-test`: `tests/ucode/` with the host ucode), strict build,
+- `make check`: docs-size test, style check, C unit tests (`make unit`:
+  each plugin function, configs through collectd's own parser, and the
+  read flow against a host ubusd started under `unshare -r` and
+  `build/fake_object`), ucode tests (`make ucode-test`: `tests/ucode/` with
+  the host ucode; `test_rpcd.uc` runs the rpcd script with
+  `tests/ucode/stub/ubus.uc` and a test clock), strict build,
   integration tests (host ubusd, rpcd with `ucode/rpcd/collectd-ubus`,
   fake objects, collectd).
 - `tools/host-deps.sh`: fetches the pinned sources (hash-checked tarballs,

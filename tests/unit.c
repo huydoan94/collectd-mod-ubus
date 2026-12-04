@@ -3,7 +3,13 @@
  * functions can be driven with synthetic input. */
 #include "../src/ubus.c"
 
+#include "liboconfig/oconfig.h"
 #include "unit.h"
+
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 int unit_failures;
 
@@ -30,6 +36,7 @@ static void convert(void) {
   blob_buf_init(&b, 0);
   blobmsg_add_u16(&b, "n", 7);
   EXPECT(convert_one(&b, DS_TYPE_COUNTER, &out) == 0 && out.counter == 7);
+  EXPECT(convert_one(&b, DS_TYPE_ABSOLUTE, &out) == 0 && out.absolute == 7);
 
   blob_buf_init(&b, 0);
   blobmsg_add_double(&b, "d", 2.9);
@@ -464,6 +471,420 @@ static void fuzz_read_replies(void) {
   fixture_free(&f);
 }
 
+/* ---- Config, init and shutdown, from config text. ---- */
+
+/* Puts the plugin back to its state before any config. */
+static void plugin_reset(void) {
+  ubus_plugin_shutdown();
+  conf_timeout_ms = 2000;
+  conf_failed = false;
+  ubus_conn = 0;
+  stub_reads_num = 0;
+  stub_interval = TIME_T_TO_CDTIME_T(10);
+  stub_reset();
+}
+
+/* Runs the plugin's config callback on "<Plugin ubus> body </Plugin>".
+ * Returns its result, or -9 if collectd's parser refused the text. */
+static int configure(const char *body) {
+  char path[] = "build/unit-conf-XXXXXX";
+  int fd = mkstemp(path);
+  if (fd < 0)
+    return -9;
+  FILE *f = fdopen(fd, "w");
+  fprintf(f, "<Plugin ubus>\n%s\n</Plugin>\n", body);
+  fclose(f);
+  oconfig_item_t *root = oconfig_parse_file(path);
+  unlink(path);
+  if (root == NULL || root->children_num != 1)
+    return -9;
+  int status = ubus_plugin_config(root->children);
+  oconfig_free(root);
+  return status;
+}
+
+static void config_valid(void) {
+  plugin_reset();
+  EXPECT(configure("Socket \"/run/x.sock\"\n"
+                   "Timeout 500\n"
+                   "<Query \"names\">\n Object \"hints\"\n Method \"get\"\n"
+                   " <Value name>\n  Path \"*.name\"\n </Value>\n</Query>\n"
+                   "<Query \"sta\">\n Object \"usteer\"\n Method \"get\"\n"
+                   " Args \"{\\\"a\\\": 1}\"\n Interval 5\n"
+                   " Path \"*.*{names.name}\"\n"
+                   " <Value>\n  Path \"signal\"\n  Type \"signal_power\"\n"
+                   "  TypeInstance \"sig\"\n  PluginInstance \"p\"\n"
+                   " </Value>\n</Query>") == 0);
+  EXPECT(queries_num == 2 && conf_timeout_ms == 500 && !conf_failed);
+  EXPECT(conf_socket != NULL && strcmp(conf_socket, "/run/x.sock") == 0);
+  if (queries_num == 2) {
+    const ubus_query_t *n = queries[0], *q = queries[1];
+    const ubus_value_t *l = n->values, *v = q->values;
+    EXPECT(n->values_num == 1 && strcmp(l->name, "name") == 0 &&
+           strcmp(l->leaf, "*.name") == 0 && l->type == NULL);
+    EXPECT(strcmp(q->object, "usteer") == 0 && strcmp(q->method, "get") == 0);
+    EXPECT(q->interval == TIME_T_TO_CDTIME_T(5));
+    EXPECT(strcmp(q->root, "*.*{names.name}") == 0);
+    EXPECT(json_is(&q->args, "{\"a\":1}"));
+    EXPECT(strcmp(v->leaf, "signal") == 0 &&
+           strcmp(v->type, "signal_power") == 0 &&
+           strcmp(v->type_instance, "sig") == 0 &&
+           strcmp(v->plugin_instance, "p") == 0);
+  }
+  EXPECT(stub_log_counts[LOG_ERR] == 0);
+  /* A query Path makes the value Path optional. */
+  plugin_reset();
+  EXPECT(configure("<Query q>\n Object o\n Method m\n Path \"a.b\"\n"
+                   " <Value>\n  Type gauge\n </Value>\n</Query>") == 0);
+  EXPECT(queries_num == 1 && queries[0]->values->leaf == NULL);
+  plugin_reset();
+}
+
+/* Each mistake drops its query, says why and that it is ignored; the
+ * other queries stay. */
+static void config_errors(void) {
+  static const struct {
+    const char *body, *error;
+  } cases[] = {
+      {"Method m\n <Value>\n Path x\n Type gauge\n </Value>",
+       "needs an Object"},
+      {"Object o\n <Value>\n Path x\n Type gauge\n </Value>", "needs a Method"},
+      {"Object o\n Method m", "needs at least one <Value>"},
+      {"Object o\n Method m\n <Value>\n Type gauge\n </Value>",
+       "<Value> needs a Path"},
+      {"Object o\n Method m\n <Value>\n Path x\n </Value>", "needs a Type"},
+      {"Object o\n Method m\n <Value>\n Path x\n Type gauge\n Colour red\n"
+       " </Value>",
+       "unknown option \"Colour\" in <Value>"},
+      {"Object o\n Method m\n <Value>\n Path x\n Type gauge\n Map \"n.n\"\n"
+       " </Value>",
+       "mark the \"*\" instead"},
+      {"Object o\n Method m\n <Value n>\n Path \"*.n\"\n Type gauge\n"
+       " </Value>",
+       "is a lookup"},
+      {"Object o\n Method m\n <Value \"a.b\">\n Path \"*.n\"\n </Value>",
+       "must not contain a dot"},
+      {"Object o\n Method m\n <Value \"\">\n Path \"*.n\"\n </Value>",
+       "must not contain a dot or be empty"},
+      {"Object o\n Method m\n <Value 5>\n Path \"*.n\"\n </Value>",
+       "takes one name"},
+      {"Object o\n Method m\n <Value n>\n Path \"*.n\"\n </Value>\n"
+       " <Value n>\n Path \"*.m\"\n </Value>",
+       "two <Value \"n\"> lookups"},
+      {"Object o\n Method m\n Args \"{bad\"\n <Value>\n Path x\n Type gauge\n"
+       " </Value>",
+       "invalid Args"},
+      {"Object o\n Method m\n Interval -1\n <Value>\n Path x\n Type gauge\n"
+       " </Value>",
+       "not negative"},
+      {"Object o\n Method m\n Colour red\n <Value>\n Path x\n Type gauge\n"
+       " </Value>",
+       "unknown option \"Colour\""},
+      {"Object 5\n Method m\n <Value>\n Path x\n Type gauge\n </Value>",
+       "string argument"},
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    char *body = ssnprintf_alloc(
+        "<Query ok>\n Object o\n Method m\n <Value>\n Path x\n Type gauge\n"
+        " </Value>\n</Query>\n<Query bad>\n %s\n</Query>",
+        cases[i].body);
+    plugin_reset();
+    EXPECT(configure(body) == 0);
+    sfree(body);
+    if (queries_num != 1 || stub_logged(LOG_ERR, cases[i].error) != 1 ||
+        stub_logged(LOG_ERR, "query \"bad\" ignored") != 1) {
+      fprintf(stderr, "config_errors: case %zu (%s)\n", i, cases[i].error);
+      unit_failures++;
+    }
+  }
+  /* A query name that is not a string. */
+  plugin_reset();
+  EXPECT(configure("<Query 5>\n Object o\n Method m\n <Value>\n Path x\n"
+                   " Type gauge\n </Value>\n</Query>") == 0);
+  EXPECT(queries_num == 0 && stub_logged(LOG_ERR, "string argument") == 1);
+  /* A query defined twice: the second is dropped. */
+  plugin_reset();
+  EXPECT(configure("<Query q>\n Object o\n Method m\n <Value>\n Path x\n"
+                   " Type gauge\n </Value>\n</Query>\n"
+                   "<Query q>\n Object o2\n Method m\n <Value>\n Path x\n"
+                   " Type gauge\n </Value>\n</Query>") == 0);
+  EXPECT(queries_num == 1 && strcmp(queries[0]->object, "o") == 0 &&
+         stub_logged(LOG_ERR, "is defined twice") == 1);
+  /* Plugin options: the whole plugin fails. */
+  static const char *global[] = {"Timeout 0", "Timeout -5", "Timeout \"x\"",
+                                 "Socket 5", "Colour red"};
+  for (size_t i = 0; i < sizeof(global) / sizeof(global[0]); i++) {
+    plugin_reset();
+    EXPECT(configure(global[i]) == -1 && conf_failed);
+    EXPECT(ubus_plugin_init() == -1);
+  }
+  plugin_reset();
+}
+
+static void init_flow(void) {
+  /* Valid queries: one read callback per call, a start line, a warning
+   * when ubus is not there yet. */
+  plugin_reset();
+  EXPECT(configure("Socket \"build/no-such.sock\"\n"
+                   "<Query a>\n Object o\n Method m\n <Value>\n Path x\n"
+                   " Type gauge\n </Value>\n</Query>\n"
+                   "<Query b>\n Object o\n Method m\n <Value>\n Path y\n"
+                   " Type derive\n </Value>\n</Query>\n"
+                   "<Query c>\n Object o\n Method m\n Interval 20\n"
+                   " <Value>\n Path z\n Type counter\n </Value>\n"
+                   " <Value n>\n Path \"*.n\"\n </Value>\n</Query>") == 0);
+  EXPECT(ubus_plugin_init() == 0);
+  EXPECT(stub_reads_num == 2 && strcmp(stub_reads[0].name, "ubus-a") == 0 &&
+         strcmp(stub_reads[1].name, "ubus-c") == 0);
+  EXPECT(stub_reads[0].interval == TIME_T_TO_CDTIME_T(10) &&
+         stub_reads[1].interval == TIME_T_TO_CDTIME_T(20));
+  EXPECT(stub_logged(LOG_INFO, "started: 3 queries in 2 calls") == 1);
+  EXPECT(stub_logged(LOG_INFO, "queries \"a\", \"b\" share one call of o m") ==
+         1);
+  EXPECT(stub_logged(LOG_WARNING, "cannot connect to ubus at build/no-such") ==
+         1);
+  EXPECT(queries[0]->values->ds_type == DS_TYPE_GAUGE &&
+         queries[1]->values->ds_type == DS_TYPE_DERIVE &&
+         queries[2]->values->ds_type == DS_TYPE_COUNTER);
+  plugin_reset();
+
+  /* Mistakes found at init: the query is ignored, the others run. */
+  static const struct {
+    const char *query, *error;
+  } cases[] = {
+      {"<Value>\n Path x\n Type nosuch\n </Value>", "unknown Type \"nosuch\""},
+      {"<Value>\n Path x\n Type if_octets\n </Value>", "has 2 data sources"},
+      {"Interval 1\n <Value>\n Path x\n Type gauge\n </Value>",
+       "must be shorter than the query's interval"},
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    char *body = ssnprintf_alloc(
+        "Socket \"build/no-such.sock\"\nTimeout 1500\n"
+        "<Query ok>\n Object o\n Method m\n <Value>\n Path x\n Type gauge\n"
+        " </Value>\n</Query>\n<Query bad>\n Object o\n Method m2\n %s\n"
+        "</Query>",
+        cases[i].query);
+    plugin_reset();
+    EXPECT(configure(body) == 0);
+    sfree(body);
+    EXPECT(ubus_plugin_init() == 0);
+    if (stub_reads_num != 1 || stub_logged(LOG_ERR, cases[i].error) != 1 ||
+        stub_logged(LOG_ERR, "query \"bad\" ignored") != 1 ||
+        stub_logged(LOG_INFO, "started: 1 query in 1 call") != 1) {
+      fprintf(stderr, "init_flow: case %zu (%s)\n", i, cases[i].error);
+      unit_failures++;
+    }
+  }
+
+  /* No valid query: a warning, no read callback. */
+  plugin_reset();
+  EXPECT(configure("<Query bad>\n Object o\n Method m\n <Value>\n Path x\n"
+                   " Type nosuch\n </Value>\n</Query>") == 0);
+  EXPECT(ubus_plugin_init() == 0 && stub_reads_num == 0);
+  EXPECT(stub_logged(LOG_WARNING, "no valid <Query> configured") == 1);
+  plugin_reset();
+  EXPECT(configure("") == 0 && ubus_plugin_init() == 0 && stub_reads_num == 0);
+  EXPECT(stub_logged(LOG_WARNING, "no valid <Query> configured") == 1);
+  plugin_reset();
+
+  module_register(); /* registers config, init, shutdown: stubs accept */
+}
+
+/* ---- The read path against a real ubusd and a fake collectd.ubus. ---- */
+
+#define LIVE_DIR "build/unit-live"
+
+typedef struct {
+  pid_t ubusd, rpcd;
+  int reads; /* "call read" lines the fake object printed so far */
+} live_t;
+
+static pid_t spawn(const char *out, char *const argv[]) {
+  fflush(stdout);
+  fflush(stderr);
+  pid_t pid = fork();
+  if (pid == 0) {
+    FILE *f = freopen(out, "a", stdout);
+    (void)f;
+    setenv("LD_LIBRARY_PATH", "build/host/lib", 1);
+    execv(argv[0], argv);
+    _exit(127);
+  }
+  return pid;
+}
+
+static void stop(pid_t *pid) {
+  if (*pid > 0) {
+    kill(*pid, SIGKILL);
+    waitpid(*pid, NULL, 0);
+  }
+  *pid = 0;
+}
+
+/* Waits up to 3 s for object (or, with NULL, the socket) to appear. */
+static bool appears(const char *object) {
+  for (int i = 0; i < 300; i++) {
+    struct ubus_context *ctx = ubus_connect(LIVE_DIR "/ubus.sock");
+    uint32_t id;
+    bool found = ctx != NULL &&
+                 (object == NULL || ubus_lookup_id(ctx, object, &id) == 0);
+    if (ctx != NULL)
+      ubus_free(ctx);
+    if (found)
+      return true;
+    usleep(10000);
+  }
+  return false;
+}
+
+static void live_ubusd(live_t *l) {
+  /* In a user namespace where this user is root, so ubusd lets every
+   * client publish (as tests/integration.sh does). */
+  char *argv[] = {"/usr/bin/unshare",    "-r", "build/host/sbin/ubusd", "-s",
+                  LIVE_DIR "/ubus.sock", NULL};
+  unlink(LIVE_DIR "/ubus.sock");
+  l->ubusd = spawn(LIVE_DIR "/ubusd.out", argv);
+  EXPECT(appears(NULL));
+}
+
+static void live_rpcd(live_t *l) {
+  char *argv[] = {"build/fake_object", LIVE_DIR "/ubus.sock", "collectd.ubus",
+                  LIVE_DIR "/reply.json", NULL};
+  l->rpcd = spawn(LIVE_DIR "/rpcd.out", argv);
+  EXPECT(appears("collectd.ubus"));
+}
+
+static void live_reply(const char *json) {
+  FILE *f = fopen(LIVE_DIR "/reply.json", "w");
+  fputs(json, f);
+  fclose(f);
+}
+
+/* Calls read callback 0 once; returns how many calls of rpcd's read it
+ * made. */
+static int live_read(live_t *l) {
+  user_data_t ud = {.data = stub_reads[0].data};
+  EXPECT(stub_reads[0].callback(&ud) == 0);
+  int n = 0;
+  char line[256];
+  FILE *f = fopen(LIVE_DIR "/rpcd.out", "r");
+  while (f != NULL && fgets(line, sizeof(line), f) != NULL)
+    n += strcmp(line, "call read\n") == 0;
+  if (f != NULL)
+    fclose(f);
+  int made = n - l->reads;
+  l->reads = n;
+  return made;
+}
+
+static bool file_is(const char *path, const char *want) {
+  char buf[4096] = "";
+  FILE *f = fopen(path, "r");
+  size_t n = f != NULL ? fread(buf, 1, sizeof(buf) - 1, f) : 0;
+  if (f != NULL)
+    fclose(f);
+  buf[n] = '\0';
+  if (strcmp(buf, want) != 0)
+    fprintf(stderr, "%s: got %s\n", path, buf);
+  return strcmp(buf, want) == 0;
+}
+
+static void read_live(void) {
+  live_t l = {0};
+
+  mkdir(LIVE_DIR, 0755);
+  unlink(LIVE_DIR "/rpcd.out");
+  live_reply("{\"values\":[[0,\"q\",\"x\",5]]}");
+  unlink(LIVE_DIR "/ubus.sock");
+  plugin_reset();
+  EXPECT(configure("Socket \"" LIVE_DIR "/ubus.sock\"\nTimeout 500\n"
+                   "<Query q>\n Object o\n Method m\n Args \"{\\\"n\\\": 1}\"\n"
+                   " <Value>\n Path x\n Type gauge\n </Value>\n</Query>") == 0);
+
+  /* ubus not there at start: a warning; the first read connects. */
+  EXPECT(ubus_plugin_init() == 0 && stub_reads_num == 1);
+  EXPECT(stub_logged(LOG_WARNING, "cannot connect to ubus") == 1);
+  live_read(&l);
+  EXPECT(stub_logged(LOG_WARNING, "Connection failed") == 1);
+  live_ubusd(&l);
+  live_rpcd(&l);
+  stub_reset();
+  EXPECT(live_read(&l) == 1);
+  EXPECT(stub_logged(LOG_INFO, "connected to ubus at " LIVE_DIR) == 1);
+
+  /* Values dispatched, recovery logged, the request as built. */
+  EXPECT(stub_dispatches_num == 1 && dispatched("q", "x", 5));
+  EXPECT(stub_logged(LOG_INFO, "query \"q\" recovered") == 1);
+  EXPECT(file_is(LIVE_DIR "/reply.json.req",
+                 "{\"object\":\"o\",\"method\":\"m\",\"args\":{\"n\":1},"
+                 "\"paths\":[{\"path\":\"x\",\"base\":\"q\",\"type\":"
+                 "\"gauge\"}],\"lookups\":[],\"wait\":500}"));
+
+  /* rpcd's object missing: one warning, however many reads; back:
+   * recovered. */
+  stop(&l.rpcd);
+  stub_reset();
+  live_read(&l);
+  live_read(&l);
+  EXPECT(stub_logged(LOG_WARNING, "rpcd object collectd.ubus not found") == 1);
+  live_rpcd(&l);
+  stub_reset();
+  EXPECT(live_read(&l) == 1 && stub_logged(LOG_INFO, "recovered") == 1);
+
+  /* rpcd restarted under a new id: looked up again, no warning. */
+  stop(&l.rpcd);
+  live_rpcd(&l);
+  stub_reset();
+  EXPECT(live_read(&l) == 1 && stub_dispatches_num == 1);
+  EXPECT(stub_log_counts[LOG_WARNING] == 0);
+
+  /* No answer within Timeout: one warning; a late reply rpcd kept is
+   * dispatched without "recovered"; the next answer in time recovers. */
+  live_reply("{\"values\":[[0,\"q\",\"x\",6]],\"_delay_ms\":800}");
+  stub_reset();
+  EXPECT(live_read(&l) == 1 && stub_dispatches_num == 0);
+  EXPECT(stub_logged(LOG_WARNING, "still waiting for the reply of o m") == 1);
+  usleep(400000); /* let the fake answer the timed-out call */
+  live_reply("{\"values\":[[0,\"q\",\"x\",7]],\"late\":true}");
+  stub_reset();
+  EXPECT(live_read(&l) == 1 && dispatched("q", "x", 7));
+  EXPECT(stub_log_counts[LOG_INFO] == 0 && stub_log_counts[LOG_WARNING] == 0);
+  live_reply("{\"values\":[[0,\"q\",\"x\",8]]}");
+  stub_reset();
+  EXPECT(live_read(&l) == 1 && dispatched("q", "x", 8));
+  EXPECT(stub_logged(LOG_INFO, "recovered") == 1);
+
+  /* ubusd gone: one warning; back: reconnected and recovered. */
+  stop(&l.rpcd);
+  stop(&l.ubusd);
+  stub_reset();
+  live_read(&l);
+  live_read(&l);
+  EXPECT(stub_logged(LOG_WARNING, "Connection failed") == 1);
+  live_ubusd(&l);
+  live_rpcd(&l);
+  stub_reset();
+  EXPECT(live_read(&l) == 1 && dispatched("q", "x", 8));
+  EXPECT(stub_logged(LOG_INFO, "recovered") == 1);
+
+  /* A failed call with a path error: the error is logged, the query
+   * dropped, nothing called any more. */
+  live_reply("{\"errors\":[[0,\"invalid Path \\\"x\\\": oops\"]],"
+             "\"_status\":2}");
+  stub_reset();
+  EXPECT(live_read(&l) == 1);
+  EXPECT(stub_logged(LOG_ERR, "query \"q\": invalid Path \"x\": oops") == 1);
+  EXPECT(stub_logged(LOG_ERR, "query \"q\" ignored") == 1);
+  EXPECT(stub_logged(LOG_WARNING, "calling o m failed: Invalid argument") == 1);
+  EXPECT(stub_logged(LOG_WARNING, "no valid <Query> configured") == 1);
+  EXPECT(live_read(&l) == 0);
+
+  plugin_reset();
+  EXPECT(ubus_ctx == NULL && queries_num == 0 && calls_num == 0);
+  stop(&l.rpcd);
+  stop(&l.ubusd);
+}
+
 int main(void) {
   convert();
   args_valid();
@@ -475,6 +896,10 @@ int main(void) {
   read_errors();
   bad_replies();
   fuzz_read_replies();
+  config_valid();
+  config_errors();
+  init_flow();
+  read_live();
   if (unit_failures) {
     fprintf(stderr, "unit: %d failure(s)\n", unit_failures);
     return 1;

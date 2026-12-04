@@ -10,8 +10,9 @@ style:
 	@sh tools/style-check.sh $(wildcard src/*.c src/*.h src/utils/*/*.c \
 		src/utils/*/*.h tests/*.c tests/*.h)
 
-# Unit tests: tests/unit.c includes src/ubus.c; collectd helpers come from
-# the configured tree that tools/host-deps.sh builds.
+# Unit tests: tests/unit.c includes src/ubus.c; collectd helpers and its
+# config parser come from the configured tree that tools/host-deps.sh
+# builds.
 CD := build/collectd-5.12.0
 HOST := build/host
 SANITIZE := -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined
@@ -28,9 +29,10 @@ build/unit: tests/unit.c tests/unit.h tests/stubs.c src/ubus.c Makefile
 	@echo "  CC      $@"; $(CC) $(UNIT_CFLAGS) -o $@ tests/unit.c \
 		tests/stubs.c \
 		$(CD)/src/utils/common/common.c $(CD)/src/daemon/utils_complain.c \
-		$(CD)/src/daemon/utils_time.c $(UNIT_LIBS)
+		$(CD)/src/daemon/utils_time.c $(CD)/.libs/liboconfig.a $(UNIT_LIBS)
 
-unit: build/unit
+# The read tests start the host ubusd and build/fake_object.
+unit: build/unit build/fake_object
 	@UBSAN_OPTIONS=halt_on_error=1 ./build/unit
 
 strict:
