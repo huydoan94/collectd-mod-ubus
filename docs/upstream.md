@@ -64,9 +64,9 @@ To copy into the pull request (adapt the tested list to your own runs):
 > - `collectd.init`: `ubus_query` UCI sections become `<Query>` blocks;
 >   `collectd.uci`: commented examples.
 >
-> Paths select fields with dots, a subset of jsonfilter's syntax
-> (`["key.with.dots"]`, `[0]`, `[*]`) and `*` for every key, which names
-> each series by the keys it matched. A query can name keys with strings
+> Paths use jsonfilter's syntax without filters or unions (`@.a.b`,
+> `["key.with.dots"]`, `[0]`, `[*]`); `*` takes every key and names each
+> series by the keys it matched. A query can name keys with strings
 > from another call, for example MAC addresses with host names from
 > `luci-rpc getHostHints`: `option path '*.*{names.name}'`. Queries asking
 > the same call share it; a slow object gets at most one call running.
@@ -85,10 +85,12 @@ To copy into the pull request (adapt the tested list to your own runs):
 > Tested:
 > - snapshot SDK builds for x86_64, aarch64_cortex-a53, mips_24kc and
 >   arm_cortex-a9_vfpv3-d16 (CI); patch refresh clean;
-> - host unit tests under ASan/UBSan, including randomised replies, and
->   integration tests with ubusd and collectd (ubusd restart or frozen,
->   objects missing, restarting or slow, replies changing shape, bad
->   config);
-> - x86/64 snapshot VM: UCI configuration, emulated usteer and host hints;
-> - aarch64 filogic 25.12 routers: network.device and usteer clients,
->   named by host, sent to a metrics store.
+> - host: C unit tests under ASan/UBSan (including randomised replies),
+>   ucode tests of the rpcd script and module, and integration tests with
+>   ubusd, rpcd and collectd (ubusd or rpcd restart, objects missing or
+>   slow, replies changing shape, bad config);
+> - x86/64 snapshot VM: UCI configuration with emulated usteer and host
+>   hints; objects gone or slow, rpcd restart, reloads, 300-client
+>   replies; exceptions injected into the rpcd script (rpcd keeps running,
+>   one syslog line each).
+> <!-- Add your own device runs here, e.g. "Tested on <device>, OpenWrt <version>". -->
