@@ -22,11 +22,9 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  * DEALINGS IN THE SOFTWARE.
  *
- * Reads numeric fields from ubus method replies on OpenWrt and dispatches
- * them as collectd values. The calls themselves, the paths, lookups and
- * marks are done by rpcd's object collectd.ubus (a ucode script shipped
- * with this plugin): this plugin sends it the configured calls and paths
- * and dispatches the numbers it returns.
+ * Dispatches numbers from ubus method replies. rpcd's collectd.ubus (a
+ * ucode script shipped with this plugin) makes the calls and applies the
+ * paths.
  **/
 
 #include "collectd.h"
@@ -39,71 +37,59 @@
 #include <libubox/blobmsg_json.h>
 #include <libubus.h>
 
-/* The rpcd object that does the calls (ucode script collectd-ubus). */
 #define RPC_OBJECT "collectd.ubus"
 
-/* blobmsg_check_attr()'s second argument: a table member (named) or an
- * array element (unnamed). */
+/* blobmsg_check_attr()'s second argument. */
 #define ATTR_NAMED true
 #define ATTR_IN_ARRAY false
 
-/* One configured <Value>: where to find a number in the reply and how to
- * name and type it. A named <Value NAME> is a lookup instead: rpcd keeps
- * the strings its path finds as a table, which marks {query.NAME} in other
- * paths use to rename keys; it is never dispatched. */
+/* A <Value>; a named <Value NAME> is a lookup, never dispatched. */
 typedef struct ubus_value_s {
-  char *leaf;            /* the Path as configured, NULL without one */
-  char *type;            /* collectd type, single data source */
+  char *leaf;
+  char *type;
   char *type_instance;   /* NULL: rpcd's default (the last key) */
   char *plugin_instance; /* NULL: the query name */
-  int ds_type;           /* DS_TYPE_*, set at init */
-  char *name;            /* lookup values only */
+  int ds_type;
+  char *name; /* lookups only */
 } ubus_value_t;
 
-/* One configured <Query>: a method call and the values taken from its
- * reply. */
 typedef struct {
   char *name;
   char *object;
   char *method;
-  char *root;           /* the query's Path, or NULL */
-  struct blob_buf args; /* message sent with the call; empty without Args */
-  cdtime_t interval;    /* 0: collectd's global interval */
+  char *root;
+  struct blob_buf args;
+  cdtime_t interval; /* 0: collectd's global interval */
   ubus_value_t *values;
   size_t values_num;
   bool invalid; /* rpcd reported a path mistake: no longer read */
 } ubus_query_t;
 
-/* One ubus call made for every query asking the same: same Object, Method,
- * Args and interval. Each reply is read by all of its queries, in config
- * order. */
+/* One call for all queries with the same Object, Method, Args and
+ * interval. */
 typedef struct {
   ubus_query_t **queries; /* the first one's Object, Method, Args are used */
   size_t queries_num;
-  char label[128];        /* 'query "a"' or 'queries "a", "b"', for logs */
-  c_complain_t complaint; /* logs a failed call once, and its recovery */
-  int status;             /* from the last read: UBUS_STATUS_* */
+  char label[128]; /* for logs */
+  c_complain_t complaint;
+  int status;
   bool late; /* the last reply was one rpcd kept from a slow call */
 } ubus_call_t;
 
-/* A path of a read request: the value and its query. */
 typedef struct {
   ubus_query_t *query;
   ubus_value_t *value;
 } ubus_slot_t;
 
-/* One read of rpcd's collectd.ubus per interval, for all calls of queries
- * with that interval: one read callback, one request. */
+/* One read callback and one request per interval, for all its calls. */
 typedef struct {
   cdtime_t interval;
   ubus_call_t **calls;
   size_t calls_num;
-  /* The request, the calls in it (index = call index in the request) and
-   * the value each of its paths belongs to (index = path index). */
   struct blob_buf msg;
-  ubus_call_t **sent;
+  ubus_call_t **sent; /* by call index in msg */
   size_t sent_num;
-  ubus_slot_t *slots;
+  ubus_slot_t *slots; /* by path index in msg */
   size_t slots_num;
   uint32_t object_id;   /* rpcd's object, from the last lookup ... */
   uint64_t object_conn; /* ... on connection ubus_conn; 0: none */
@@ -117,13 +103,11 @@ static char *conf_socket; /* NULL: the libubus default */
 static int conf_timeout_ms = 2000;
 static bool conf_failed;
 
-/* Queries are allocated one by one so the read callbacks can keep a
- * pointer to theirs. */
+/* Allocated one by one: read callbacks keep pointers. */
 static ubus_query_t **queries;
 static size_t queries_num;
 
-/* The calls of the valid queries and the reads that make them, built at
- * init; reads are allocated one by one for the read callbacks. */
+/* Built at init; reads allocated one by one for the read callbacks. */
 static ubus_call_t **calls;
 static size_t calls_num;
 static ubus_read_t **reads;
@@ -134,16 +118,13 @@ static size_t reads_num;
  * so every use of it holds ubus_lock. */
 static struct ubus_context *ubus_ctx;
 static pthread_mutex_t ubus_lock = PTHREAD_MUTEX_INITIALIZER;
-/* Counts successful (re)connections. Object ids belong to one ubusd, so a
- * read's cached id is only used on the connection it was looked up on. */
+/* Counts (re)connections: a cached object id is valid on one. */
 static uint64_t ubus_conn;
 
-/* "query"/"queries", "call"/"calls" and so on, for log lines. */
 static const char *plural(size_t n, const char *one, const char *many) {
   return n == 1 ? one : many;
 }
 
-/* Logs the first connection to ubus, once, as daemons log their start. */
 static void connected_log(void) {
   if (ubus_conn == 1)
     INFO("ubus plugin: connected to ubus at %s",
@@ -171,9 +152,7 @@ static bool attr_is_number(const struct blob_attr *attr) {
   }
 }
 
-/* Converts a numeric leaf for a data source of ds_type. Returns -1 when the
- * number cannot be represented: negative for COUNTER/ABSOLUTE, or a double
- * that is not finite or out of range for an integer type. */
+/* Returns -1 when the number does not fit ds_type. */
 static int value_convert(struct blob_attr *leaf, int ds_type, value_t *out) {
   if (!attr_is_number(leaf))
     return -1;
@@ -214,8 +193,6 @@ static int value_convert(struct blob_attr *leaf, int ds_type, value_t *out) {
   }
 }
 
-/* Sets the message sent with every call of q from a JSON object. Returns -1
- * if json is not valid JSON or not an object. */
 static int query_args_set(ubus_query_t *q, const char *json) {
   blob_buf_init(&q->args, 0);
   if (!blobmsg_add_json_from_string(&q->args, json)) {
@@ -239,13 +216,11 @@ static void query_free(ubus_query_t *q) {
   sfree(q);
 }
 
-/* Parses a <Value> block into a new value of q. Returns 0 or -1. */
 static int value_config(ubus_query_t *q, oconfig_item_t *ci) {
   ubus_value_t v = {0};
   int status = 0;
 
   if (ci->values_num > 0) {
-    /* <Value NAME>: a lookup. */
     status = cf_util_get_string(ci, &v.name);
     if (status != 0) {
       ERROR("ubus plugin: query \"%s\": a lookup <Value> takes one name, "
@@ -314,8 +289,7 @@ static int value_config(ubus_query_t *q, oconfig_item_t *ci) {
   return 0;
 }
 
-/* Parses a <Query> block and adds it to queries. An invalid query is
- * dropped with an error; the other queries still run. */
+/* An invalid query is dropped with an error; the others still run. */
 static int query_config(oconfig_item_t *ci) {
   ubus_query_t *q = calloc(1, sizeof(*q));
   int status = 0;
@@ -439,8 +413,7 @@ static int ubus_plugin_config(oconfig_item_t *ci) {
   return conf_failed ? -1 : 0;
 }
 
-/* Checks what needs collectd's type database and the global interval,
- * which the config callback cannot see yet. Returns 0 or -1. */
+/* What needs the type database and global interval, unknown at config. */
 static int query_init(ubus_query_t *q) {
   for (size_t i = 0; i < q->values_num; i++) {
     ubus_value_t *v = &q->values[i];
@@ -473,8 +446,6 @@ static int query_init(ubus_query_t *q) {
   return 0;
 }
 
-/* Whether a and b ask the same call: same Object, Method, Args and
- * interval (after init). */
 static bool query_same_call(const ubus_query_t *a, const ubus_query_t *b) {
   const struct blob_buf *aa = &a->args, *ba = &b->args;
   size_t len = blob_raw_len(aa->head);
@@ -501,9 +472,7 @@ static void read_free(ubus_read_t *r) {
   sfree(r);
 }
 
-/* Names the call's queries for logs, leaving out dropped ones: 'query "a"'
- * or 'queries "a", "b"' (cut at the label's size). Keeps the old name if
- * none is left. */
+/* Leaves out dropped queries; keeps the old label if none is left. */
 static void call_label_build(ubus_call_t *c) {
   char names[sizeof(c->label) - sizeof("queries ")] = "";
   size_t n = 0;
@@ -520,8 +489,6 @@ static void call_label_build(ubus_call_t *c) {
              names);
 }
 
-/* Adds call c to the read of its interval, or to a new read. Returns 0
- * or -1. */
 static int reads_add(ubus_call_t *c) {
   cdtime_t interval = c->queries[0]->interval;
   ubus_read_t *r = NULL;
@@ -548,8 +515,6 @@ static int reads_add(ubus_call_t *c) {
   return 0;
 }
 
-/* Adds q to the call asking the same, or to a new one in the read of its
- * interval. Returns 0 or -1. */
 static int calls_add(ubus_query_t *q) {
   ubus_call_t *c = NULL;
   bool added = false;
@@ -578,8 +543,6 @@ static int calls_add(ubus_query_t *q) {
   return added ? reads_add(c) : 0;
 }
 
-/* Adds one path of v (of query q) to a request: { root, path } and the
- * lookup ("query.name"), or the naming parts rpcd uses for a value. */
 static void request_path(struct blob_buf *b, const ubus_query_t *q,
                          const ubus_value_t *v) {
   void *t = blobmsg_open_table(b, NULL);
@@ -601,7 +564,6 @@ static void request_path(struct blob_buf *b, const ubus_query_t *q,
   blobmsg_close_table(b, t);
 }
 
-/* Adds every configured lookup, as "query.name", for the marks. */
 static void request_lookups(struct blob_buf *b) {
   void *a = blobmsg_open_array(b, "lookups");
   for (size_t i = 0; i < queries_num; i++) {
@@ -618,7 +580,6 @@ static void request_lookups(struct blob_buf *b) {
   blobmsg_close_array(b, a);
 }
 
-/* The number of paths c sends: those of its valid queries. */
 static size_t call_paths(const ubus_call_t *c) {
   size_t n = 0;
   for (size_t i = 0; i < c->queries_num; i++)
@@ -626,8 +587,6 @@ static size_t call_paths(const ubus_call_t *c) {
   return n;
 }
 
-/* Adds call c and its valid queries' paths to r's request, and which value
- * each path index belongs to. */
 static void request_call(ubus_read_t *r, ubus_call_t *c) {
   const ubus_query_t *first = c->queries[0];
   const struct blob_buf *call_args = &first->args;
@@ -654,8 +613,6 @@ static void request_call(ubus_read_t *r, ubus_call_t *c) {
   blobmsg_close_table(&r->msg, t);
 }
 
-/* Builds r's request for rpcd from the calls with valid queries. Returns 0
- * or -1. */
 static int read_request_build(ubus_read_t *r) {
   size_t paths = 0;
 
@@ -684,13 +641,11 @@ static int read_request_build(ubus_read_t *r) {
   }
   blobmsg_close_array(&r->msg, a);
   request_lookups(&r->msg);
-  /* How long this plugin waits: rpcd answers within it with the calls done
-   * by then, and keeps the others' replies for the next read. */
+  /* rpcd answers within it; replies after it go to the next read. */
   blobmsg_add_u32(&r->msg, "wait", (uint32_t)conf_timeout_ms);
   return 0;
 }
 
-/* The fields of an array entry of a read reply, if it has n of them. */
 static bool entry_fields(struct blob_attr *entry, struct blob_attr **field,
                          size_t n) {
   struct blob_attr *attr;
@@ -708,7 +663,6 @@ static bool entry_fields(struct blob_attr *entry, struct blob_attr **field,
   return i == n;
 }
 
-/* The slot an entry's first field points to, or NULL. */
 static const ubus_slot_t *entry_slot(const ubus_read_t *r,
                                      struct blob_attr *index) {
   if (!attr_is_number(index))
@@ -717,7 +671,7 @@ static const ubus_slot_t *entry_slot(const ubus_read_t *r,
   return i >= 0 && (uint64_t)i < r->slots_num ? &r->slots[i] : NULL;
 }
 
-/* Dispatches one [ index, plugin_instance, type_instance, number ]. */
+/* [ index, plugin_instance, type_instance, number ] */
 static void read_value(const ubus_read_t *r, struct blob_attr *entry) {
   struct blob_attr *field[4];
 
@@ -746,7 +700,7 @@ static void read_value(const ubus_read_t *r, struct blob_attr *entry) {
   plugin_dispatch_values(&vl);
 }
 
-/* Logs one [ index, message ] of a read reply and drops that query. */
+/* [ index, message ]: drops that query. */
 static void read_error(ubus_read_t *r, struct blob_attr *entry) {
   struct blob_attr *field[2];
 
@@ -763,7 +717,7 @@ static void read_error(ubus_read_t *r, struct blob_attr *entry) {
   r->dropped = true;
 }
 
-/* Takes call k's [ status, late ] of a read reply. */
+/* [ status, late ] of call k. */
 static void read_call(ubus_read_t *r, size_t k, struct blob_attr *entry) {
   struct blob_attr *field[2];
 
@@ -777,7 +731,6 @@ static void read_call(ubus_read_t *r, size_t k, struct blob_attr *entry) {
   r->sent[k]->late = blobmsg_get_bool(field[1]);
 }
 
-/* libubus data callback of a read: { values, errors, calls }. */
 static void read_reply(struct ubus_request *req, int type,
                        struct blob_attr *msg) {
   ubus_read_t *r = req->priv;
@@ -804,16 +757,14 @@ static void read_reply(struct ubus_request *req, int type,
   }
 }
 
-/* Whether libubus saw the socket close. A send to a dead ubusd returns
- * UBUS_STATUS_INVALID_ARGUMENT but marks the socket eof. Must hold
- * ubus_lock. */
+/* A send to a dead ubusd returns UBUS_STATUS_INVALID_ARGUMENT but marks
+ * the socket eof. Must hold ubus_lock. */
 static bool connection_lost(void) {
   const struct uloop_fd *sock = &ubus_ctx->sock;
   return sock->eof;
 }
 
-/* Looks up rpcd's object for r on the current connection. Must hold
- * ubus_lock. */
+/* Must hold ubus_lock. */
 static int read_lookup(ubus_read_t *r) {
   uint32_t id;
   int status = ubus_lookup_id(ubus_ctx, RPC_OBJECT, &id);
@@ -825,14 +776,9 @@ static int read_lookup(ubus_read_t *r) {
   return status == UBUS_STATUS_NOT_FOUND ? CALL_NO_RPCD : status;
 }
 
-/* Reads once for r: one request to rpcd, waiting up to Timeout; each call's
- * status comes in the reply. Must hold ubus_lock. Returns 0, UBUS_STATUS_*
- * (UBUS_STATUS_CONNECTION_FAILED whenever the connection is gone) or
- * CALL_NO_RPCD.
- *
- * rpcd's object id is looked up once and kept: ubus_lookup_id() has no
- * timeout. It is looked up again on "Not found" (rpcd may have restarted
- * under a new id) and after a reconnect. */
+/* Must hold ubus_lock. Returns 0, UBUS_STATUS_* or CALL_NO_RPCD. rpcd's
+ * id is kept, as ubus_lookup_id() has no timeout, and looked up again on
+ * "Not found" (rpcd restarted) and after a reconnect. */
 static int read_once(ubus_read_t *r) {
   if (ubus_ctx == NULL) {
     ubus_ctx = ubus_connect(conf_socket);
@@ -864,12 +810,10 @@ static int read_once(ubus_read_t *r) {
   return connection_lost() ? UBUS_STATUS_CONNECTION_FAILED : status;
 }
 
-/* Logs call c's failure once, or its recovery. status: the read's, or else
- * c's own. */
 static void call_log(ubus_call_t *c, int status) {
   const ubus_query_t *q = c->queries[0];
 
-  /* A late reply: its values are dispatched, the object is still slow. */
+  /* A late reply: the object is still slow. */
   if (status == 0 && c->late)
     return;
   if (status == 0)
@@ -891,8 +835,6 @@ static void call_log(ubus_call_t *c, int status) {
                     q->object, q->method, ubus_strerror(status));
 }
 
-/* Warns when no query is left: none valid at init, or rpcd's errors have
- * dropped the rest. */
 static void queries_left_check(void) {
   for (size_t i = 0; i < queries_num; i++)
     if (!queries[i]->invalid)
@@ -910,8 +852,7 @@ static int ubus_plugin_read(user_data_t *ud) {
     return 0;
   }
   status = read_once(r);
-  /* ubusd restarted or went away: libubus does not reconnect by itself
-   * outside uloop. Reconnect and retry once per interval. */
+  /* libubus does not reconnect outside uloop: once per interval. */
   if (status == UBUS_STATUS_CONNECTION_FAILED && ubus_ctx != NULL) {
     if (ubus_reconnect(ubus_ctx, conf_socket) == 0) {
       ubus_conn++;
@@ -927,8 +868,8 @@ static int ubus_plugin_read(user_data_t *ud) {
     queries_left_check();
   }
   pthread_mutex_unlock(&ubus_lock);
-  /* Always 0: a failing read callback is suspended by collectd for growing
-   * periods, which would delay recovery after ubusd or the object return. */
+  /* Always 0: collectd suspends a failing read callback for growing
+   * periods, delaying recovery. */
   return 0;
 }
 

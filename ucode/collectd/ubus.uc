@@ -1,19 +1,13 @@
 // SPDX-License-Identifier: MIT
 //
-// collectd.ubus: the path syntax, lookups and marks of collectd-mod-ubus,
-// used by its rpcd script (/usr/share/rpcd/ucode/collectd-ubus).
-//
-// Path syntax: jsonfilter's (-e), without filters or unions.
-//   [ "@" | "$" ] steps; a step is "." key, "[*]", "[N]", '["key"]' or
-//   "['key']"; the first key of a path without "@"/"$" takes no dot.
-//   A key "*" (or "[*]") takes every key or list entry; a key of digits
-//   also selects a list entry. "{query.lookup}" right after such a step is
-//   a mark: the key it matched is renamed from that lookup's table.
+// Paths, lookups and marks of collectd-mod-ubus, for its rpcd script.
+// Path syntax: jsonfilter's, without filters or unions; "{query.lookup}"
+// after a "*" renames the key it matched from that lookup's table.
 'use strict';
 
 const STEP = /\[\*\]|\[[0-9]+\]|\["([^"\\]|\\.)*"\]|\['[^'\\]*'\]|\.?[^.[{]+|\{[^}]*\}/g;
 
-// Parses a path; returns { steps } or { error }.
+// Returns { steps } or { error }.
 export function parse(path) {
 	let pos = match(path, /^[@$][.[]/) ? 1 : 0, steps = [];
 	let fail = (what) => ({ error: `${what ?? `unexpected "${substr(path, pos, 1)}"`} at offset ${pos}` });
@@ -23,8 +17,6 @@ export function parse(path) {
 	for (let m in match(substr(path, pos), STEP) ?? []) {
 		let t = m[0], c = substr(t, 0, 1), last = steps[length(steps) - 1], key;
 
-		// A step must start where the last one ended; a dot-less key only
-		// at the start.
 		if (substr(path, pos, length(t)) != t ||
 		    (c != '[' && c != '{' && (c == '.') == (pos == 0)))
 			return fail();
@@ -49,25 +41,20 @@ export function parse(path) {
 	return pos < length(path) ? fail() : { steps };
 }
 
-// Characters outside [A-Za-z0-9._-] become "_", so keys such as MAC
-// addresses are safe in every output plugin.
+// Keys such as MAC addresses must be safe in every output plugin.
 function sanitize(str) {
 	return replace(str, /[^A-Za-z0-9._-]/g, '_');
 }
 
-// One configured path, as the plugin sends it: { root, path } plus either
-// lookup ("query.name") or base (plugin instance before the matched keys),
-// type and ti (TypeInstance, if set). root: the query's Path; path: the
-// value's Path below it. known: { "query.name": true } for every lookup.
-// Returns what apply() needs, or { error }: the message for the query.
+// e: { root, path } and either lookup ("query.name") or base, type, ti.
+// known: { "query.name": true }. Returns what apply() needs, or { error }.
 export function prepare(e, known) {
 	let steps = [], rootn = 0;
 
 	for (let part in [ 'root', 'path' ]) {
 		if (e[part] == null)
 			continue;
-		// ucode before 8bd004a1 (2026-09, so OpenWrt 25.12) aborts rpcd on
-		// match(non-string, /…/g).
+		// ucode before 8bd004a1 (OpenWrt 25.12) aborts on match(non-string).
 		if (type(e[part]) != 'string')
 			return { error: `invalid ${part}: not a string` };
 		let r = parse(e[part]);
@@ -82,7 +69,6 @@ export function prepare(e, known) {
 	if (!length(steps))
 		return { error: '<Value> needs a Path' };
 
-	// marks: per "*", its mark or null.
 	let wildcards = 0, last = null, marks = [];
 	for (let s in steps) {
 		if (s.kind != 'any') {
@@ -104,26 +90,20 @@ export function prepare(e, known) {
 			return { error: `${value}: a lookup Path cannot hold marks` };
 		return { steps, lookup: e.lookup };
 	}
-	// TypeInstance by default: the last key that is not "*", unless it
-	// only repeats the type.
+	// Default: the last key that is not "*", unless it repeats the type.
 	let ti = e.ti ?? (last != null && last != e.type ? last : '');
-	// rootn: steps from the root Path, walked once for all values below it.
 	return { steps, rootn, root: e.root ?? '', wildcards, marks,
 	         base: sanitize(e.base ?? ''), ti: sanitize(ti) };
 }
 
-// Whether a request to collectd.ubus may be served. read makes rpcd (root)
-// call whatever object and method its caller names, so only local root -
-// collectd - may use it: not other users, and not web sessions (calls
-// through rpcd's HTTP gateway carry ubus_rpc_session), even admin ones.
+// read makes rpcd (root) call whatever its caller names: only local root,
+// not web sessions (they carry ubus_rpc_session), even admin ones.
 export function caller_allowed(request) {
 	return request?.info?.acl?.user == 'root' &&
 		request?.args?.ubus_rpc_session == null;
 }
 
-// Calls cb(keys, leaf) for every leaf the steps reach in node. keys: what
-// each "*" matched. A key step matches a table key, or an array element
-// when the key is all digits.
+// Calls cb(keys, leaf) for every leaf reached; keys: what each "*" matched.
 function walk(node, steps, depth, keys, cb) {
 	if (depth == length(steps))
 		return cb(keys, node);
@@ -153,7 +133,6 @@ function walk(node, steps, depth, keys, cb) {
 	}
 }
 
-// The node a path without "*" from step `from` on reaches, or null.
 function descend(node, steps, from) {
 	for (let d = from; d < length(steps) && node != null; d++) {
 		let key = steps[d].key, t = type(node);
@@ -167,14 +146,11 @@ function descend(node, steps, from) {
 	return node;
 }
 
-// A reply leaf as a number (booleans as 1/0), or null.
 function number(leaf) {
 	let t = type(leaf);
 	return t == 'int' || t == 'double' ? leaf : t == 'bool' ? (leaf ? 1 : 0) : null;
 }
 
-// The keys matched by "*" steps from..to of a path, renamed by their marks'
-// tables and sanitised, joined with "-".
 function named(p, keys, from, to, tables) {
 	let parts = [];
 	for (let j = from; j < to; j++) {
@@ -184,13 +160,9 @@ function named(p, keys, from, to, tables) {
 	return sanitize(join('-', parts));
 }
 
-// Applies prepared paths (null: skipped) to a reply. Lookup paths come
-// first: each refills tables[lookup] (key in lower case -> name, the first
-// entry wins) and returns nothing. A value path returns [ index, plugin
-// instance, type instance, number ] for every number (booleans as 1/0) it
-// reaches, in path order. The plugin instance is the base, then the keys
-// each "*" matched (renamed by its mark's table), joined with "-". Paths
-// below one root Path share one walk of it.
+// Lookup paths refill tables[lookup] (lower-case key -> name, first wins).
+// Value paths return [ index, plugin instance, type instance, number ] in
+// path order; paths below one root Path share one walk of it.
 export function apply(reply, prepared, tables) {
 	let groups = {}, order = [], found = [];
 
@@ -219,12 +191,9 @@ export function apply(reply, prepared, tables) {
 	for (let g in order) {
 		let matches = [];
 		walk(reply, g.steps, 0, [], (keys, node) => push(matches, [ [ ...keys ], node ]));
-		// The root's "*" (the same for every path of the group) are named
-		// once per match.
 		let names = map(matches, (m) => length(m[0]) ? named(g.paths[0][1], m[0], 0, length(m[0]), tables) : null);
 		for (let ip in g.paths) {
 			let i = ip[0], p = ip[1], out = found[i];
-			// Most paths below a root have no "*": no walk, one name.
 			let plain = p.wildcards == length(filter(g.steps, (st) => st.kind == 'any'));
 			for (let mi, m in matches) {
 				let rootw = length(m[0]);
