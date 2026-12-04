@@ -9,3 +9,8 @@ export function timer(ms, cb) {
 	push(global.fake_uloop.timers, t);
 	return t;
 };
+
+export function guard(handler) {
+	global.fake_uloop.guard = handler;
+	return true;
+};

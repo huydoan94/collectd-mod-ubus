@@ -48,7 +48,9 @@ per interval: `2026-12-04-one-read-per-interval-design.md`.
   late. `defer()` runs arriving replies while it looks an object up, so a
   read is answered only after all its calls are started. Lookup paths of
   all calls are applied before values. ucode's deferred calls time out
-  after 30 s.
+  after 30 s. The script sets ubus and uloop `guard()`s: an exception in
+  a reply or timer callback would otherwise end rpcd's loop; it goes to
+  stderr (as rpcd's own), and that read is answered by rpcd's 30 s guard.
 - Tests: `tests/unit.c` includes `src/ubus.c` (request building, errors
   dropping queries, reply dispatch, malformed and random replies under ASan);
   `tests/ucode/` tests the module with the host ucode; `tests/

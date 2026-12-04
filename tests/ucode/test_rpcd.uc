@@ -16,6 +16,18 @@ for (let name, code in { OK: 0, INVALID_ARGUMENT: 2, NOT_FOUND: 4, NO_DATA: 5,
 	scope['UBUS_STATUS_' + name] = code;
 let status = (name) => scope['UBUS_STATUS_' + name];
 
+// A callback as the ubus and uloop modules run it: an exception goes to
+// the script's guard, if it set one.
+function guarded(handler, cb, ...args) {
+	try {
+		call(cb, null, scope, ...args);
+	} catch (e) {
+		if (handler == null)
+			die(e);
+		call(handler, null, scope, e);
+	}
+}
+
 // fails: codes the next defer() calls fail with, in order; down: connect()
 // fails. defers: the calls made, each with done(code, reply).
 function fake() {
@@ -33,7 +45,7 @@ function fake() {
 					return null;
 				}
 				push(f.defers, { object, method, args,
-					done: (code, reply) => call(done, null, scope, code, reply) });
+					done: (code, reply) => guarded(f.guard, done, code, reply) });
 				// Replies that arrive while defer() looks the next object up.
 				f.during?.();
 				return {};
@@ -49,7 +61,7 @@ function fake() {
 function fire() {
 	let t = global.fake_uloop.timers[length(global.fake_uloop.timers) - 1];
 	if (!t.cancelled)
-		call(t.cb, null, scope);
+		guarded(global.fake_uloop.guard, t.cb);
 	return t;
 }
 
@@ -219,6 +231,32 @@ f.down = true;
 eq('ubusd down', read(request(read_args([ usteer() ]))).calls, [ [ status('CONNECTION_FAILED'), false ] ]);
 f.down = false;
 eq('ubusd back', read(request(read_args([ usteer() ]))), 1);
+
+// An exception in a reply or timer callback goes to the script's guards
+// (reported, rpcd keeps running); later reads work.
+f = fake(); read = load();
+eq('ubus guard set', type(f.guard), 'function');
+eq('uloop guard set', type(global.fake_uloop.guard), 'function');
+let warned = [];
+scope.warn = (m) => push(warned, m);
+r = request(read_args([ usteer() ]));
+r.reply = () => die('reply failed');
+read(r);
+f.defers[0].done(0, { x: 1 });
+eq('reply callback exception reported', match(warned[0], /^collectd.ubus: reply failed\n/) != null, true);
+r = request(read_args([ usteer() ]));
+r.reply = () => die('reply failed at the deadline');
+read(r);
+fire();
+eq('timer callback exception reported', match(warned[1], /^collectd.ubus: reply failed at the deadline\n/) != null, true);
+delete scope.warn;
+f.defers[1].done(0, { x: 2 });
+eq('then a kept reply, late', read(request(read_args([ usteer() ]))),
+   { values: [ [ 0, 'q', 'x', 2 ] ], calls: [ [ 0, true ] ] });
+r = request(read_args([ usteer() ]));
+read(r);
+f.defers[2].done(0, { x: 3 });
+eq('and a new call', r.replies, [ [ { values: [ [ 0, 'q', 'x', 3 ] ], calls: [ [ 0, false ] ] }, 0 ] ]);
 
 delete global.fake_ubus;
 delete global.fake_uloop;

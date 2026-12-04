@@ -10,3 +10,8 @@ export function connect(socket) {
 export function error(numeric) {
 	return global.fake_ubus.error(numeric);
 };
+
+export function guard(handler) {
+	global.fake_ubus.guard = handler;
+	return true;
+};

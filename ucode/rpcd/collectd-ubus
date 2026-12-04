@@ -22,9 +22,17 @@
 // (collectd) may call it; no rpcd ACL grants it to web sessions.
 'use strict';
 
-import { connect, error } from 'ubus';
-import { timer } from 'uloop';
+import { connect, error, guard as ubus_guard } from 'ubus';
+import { timer, guard as uloop_guard } from 'uloop';
 import { prepare, apply, caller_allowed } from 'collectd.ubus';
+
+// An exception in a reply or timer callback would otherwise end rpcd's
+// loop (rpcd exits); it is reported on stderr, as rpcd does its own.
+function report(e) {
+	warn(`collectd.ubus: ${e?.message}\n${e?.stacktrace?.[0]?.context ?? ''}\n`);
+}
+ubus_guard(report);
+uloop_guard(report);
 
 // rpcd's own socket is not passed to scripts; UBUS_SOCKET (tests) or the
 // default.
