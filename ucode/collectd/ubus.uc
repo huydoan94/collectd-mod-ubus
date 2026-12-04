@@ -61,7 +61,7 @@ function sanitize(str) {
 // value's Path below it. known: { "query.name": true } for every lookup.
 // Returns what apply() needs, or { error }: the message for the query.
 export function prepare(e, known) {
-	let steps = [];
+	let steps = [], rootn = 0;
 
 	for (let part in [ 'root', 'path' ]) {
 		if (e[part] == null)
@@ -76,6 +76,8 @@ export function prepare(e, known) {
 				? `invalid Path "${e.path}" (below the query's Path "${e.root}"): ${r.error}`
 				: `invalid Path "${e[part]}": ${r.error}` };
 		steps = [ ...steps, ...r.steps ];
+		if (part == 'root')
+			rootn = length(steps);
 	}
 	if (!length(steps))
 		return { error: '<Value> needs a Path' };
@@ -105,7 +107,9 @@ export function prepare(e, known) {
 	// TypeInstance by default: the last key that is not "*", unless it
 	// only repeats the type.
 	let ti = e.ti ?? (last != null && last != e.type ? last : '');
-	return { steps, wildcards, marks, base: sanitize(e.base ?? ''), ti: sanitize(ti) };
+	// rootn: steps from the root Path, walked once for all values below it.
+	return { steps, rootn, root: e.root ?? '', wildcards, marks,
+	         base: sanitize(e.base ?? ''), ti: sanitize(ti) };
 }
 
 // Whether a request to collectd.ubus may be served. read makes rpcd (root)
@@ -149,48 +153,100 @@ function walk(node, steps, depth, keys, cb) {
 	}
 }
 
-// Applies prepared paths (in order; null: skipped) to a reply. A lookup
-// path refills tables[lookup] (key in lower case -> name, the first entry
-// wins) and returns nothing; a value path returns [ index, plugin
+// The node a path without "*" from step `from` on reaches, or null.
+function descend(node, steps, from) {
+	for (let d = from; d < length(steps) && node != null; d++) {
+		let key = steps[d].key, t = type(node);
+		if (t == 'object')
+			node = node[key];
+		else if (t == 'array' && match(key, /^[0-9]+$/) && length(key) <= 10)
+			node = node[+key];
+		else
+			return null;
+	}
+	return node;
+}
+
+// A reply leaf as a number (booleans as 1/0), or null.
+function number(leaf) {
+	let t = type(leaf);
+	return t == 'int' || t == 'double' ? leaf : t == 'bool' ? (leaf ? 1 : 0) : null;
+}
+
+// The keys matched by "*" steps from..to of a path, renamed by their marks'
+// tables and sanitised, joined with "-".
+function named(p, keys, from, to, tables) {
+	let parts = [];
+	for (let j = from; j < to; j++) {
+		let table = p.marks[j] != null ? tables[p.marks[j]] : null;
+		push(parts, table?.[lc(keys[j])] ?? keys[j]);
+	}
+	return sanitize(join('-', parts));
+}
+
+// Applies prepared paths (null: skipped) to a reply. Lookup paths come
+// first: each refills tables[lookup] (key in lower case -> name, the first
+// entry wins) and returns nothing. A value path returns [ index, plugin
 // instance, type instance, number ] for every number (booleans as 1/0) it
-// reaches. The plugin instance is the base, then the keys each "*"
-// matched (renamed by its mark's table), joined with "-".
+// reaches, in path order. The plugin instance is the base, then the keys
+// each "*" matched (renamed by its mark's table), joined with "-". Paths
+// below one root Path share one walk of it.
 export function apply(reply, prepared, tables) {
-	let out = [];
+	let groups = {}, order = [], found = [];
 
 	for (let i, p in prepared) {
-		if (p == null)
+		if (p?.lookup == null)
 			continue;
-		if (p.lookup != null) {
-			let table = {};
-			walk(reply, p.steps, 0, [], function(keys, leaf) {
-				let key = lc(keys[0]);
-				if (type(leaf) == 'string' && leaf != '' && !exists(table, key))
-					table[key] = leaf;
-			});
-			tables[p.lookup] = table;
-			continue;
-		}
-
+		let table = {};
 		walk(reply, p.steps, 0, [], function(keys, leaf) {
-			let t = type(leaf), value;
-			if (t == 'int' || t == 'double')
-				value = leaf;
-			else if (t == 'bool')
-				value = leaf ? 1 : 0;
-			else
-				return;
-			let instance = p.base;
-			if (p.wildcards) {
-				let named = [];
-				for (let j, k in keys) {
-					let table = p.marks[j] != null ? tables[p.marks[j]] : null;
-					push(named, table?.[lc(k)] ?? k);
-				}
-				instance += '-' + sanitize(join('-', named));
-			}
-			push(out, [ i, instance, p.ti, value ]);
+			let key = lc(keys[0]);
+			if (type(leaf) == 'string' && leaf != '' && !exists(table, key))
+				table[key] = leaf;
 		});
+		tables[p.lookup] = table;
 	}
+
+	for (let i, p in prepared) {
+		if (p == null || p.lookup != null)
+			continue;
+		let g = groups[p.root];
+		if (g == null)
+			push(order, g = groups[p.root] = { steps: slice(p.steps, 0, p.rootn), paths: [] });
+		push(g.paths, [ i, p ]);
+		found[i] = [];
+	}
+
+	for (let g in order) {
+		let matches = [];
+		walk(reply, g.steps, 0, [], (keys, node) => push(matches, [ [ ...keys ], node ]));
+		// The root's "*" (the same for every path of the group) are named
+		// once per match.
+		let names = map(matches, (m) => length(m[0]) ? named(g.paths[0][1], m[0], 0, length(m[0]), tables) : null);
+		for (let ip in g.paths) {
+			let i = ip[0], p = ip[1], out = found[i];
+			// Most paths below a root have no "*": no walk, one name.
+			let plain = p.wildcards == length(filter(g.steps, (st) => st.kind == 'any'));
+			for (let mi, m in matches) {
+				let rootw = length(m[0]);
+				let prefix = rootw ? p.base + '-' + names[mi] : p.base;
+				if (plain) {
+					let value = number(descend(m[1], p.steps, p.rootn));
+					if (value != null)
+						push(out, [ i, prefix, p.ti, value ]);
+					continue;
+				}
+				walk(m[1], p.steps, p.rootn, m[0], function(keys, leaf) {
+					let value = number(leaf);
+					if (value != null)
+						push(out, [ i, prefix + '-' + named(p, keys, rootw, length(keys), tables), p.ti, value ]);
+				});
+			}
+		}
+	}
+
+	let out = [];
+	for (let f in found)
+		if (f != null)
+			push(out, ...f);
 	return out;
 }

@@ -115,3 +115,25 @@ eq('lookup then mark in one reply', apply(both, prep([ { path: '*.name', lookup:
 	[ [ 1, 'q-tv_lan', 'signal', -40 ] ]);
 eq('a new reply replaces the table', (apply({}, prep([ { path: '*.name', lookup: 'q.name' } ]), fresh), fresh['q.name']), {});
 eq('huge index matches nothing', apply({ a: [ 1, 2 ] }, prep([ 'a[99999999999999999999]' ]), {}), []);
+
+// Lookups are applied before values, wherever they are listed.
+let late_lookup = {};
+eq('lookup listed after the value', apply(both, prep([ '*{q.name}.signal', { path: '*.name', lookup: 'q.name' } ]), late_lookup),
+	[ [ 0, 'q-tv_lan', 'signal', -40 ] ]);
+
+// Paths below one root: walked once, values still in path order, each
+// path with its own base; a leaf "*" and a mark below the root.
+let shared = prep([
+	{ root: '*.*{names.name}', path: 'signal' },
+	{ root: '*.*{names.name}', path: 'measurements[*].rssi', base: 'lm' },
+	{ root: '*.*{names.name}', path: 'measurements[0].rssi', base: 'first' },
+	{ root: '*', path: '*.signal', base: 'other' }
+]);
+let got = apply(usteer, shared, tables);
+eq('path order kept', map(got, (v) => v[0]), [ 0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 3 ]);
+eq('root named once, leaf * after it', got[3], [ 1, 'lm-hostapd.phy1-ap0-phone-1.lan-0', 'rssi', -55 ]);
+eq('plain path through a list index', got[6], [ 2, 'first-hostapd.phy1-ap0-phone-1.lan', 'rssi', -55 ]);
+eq('another root', got[9], [ 3, 'other-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01', 'signal', -61 ]);
+eq('plain path missing or not a number', apply({ a: { b: 'x' }, c: [ 1 ] },
+	prep([ 'a.b', 'a.z', 'c.0', 'c[5]', 'c.k', 'a.b.c' ]), {}), [ [ 2, 'q', '0', 1 ] ]);
+eq('a key of digits is a table key in an object', apply({ m: { '7': 2 } }, prep([ 'm.7' ]), {}), [ [ 0, 'q', '7', 2 ] ]);

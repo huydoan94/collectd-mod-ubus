@@ -10,8 +10,9 @@ Design of the current split: `docs/superpowers/specs/2026-12-02-rpcd-delegate-de
   leaf paths below a query `Path`), `prepare` (parses one path entry,
   checks marks against the configured lookups and the lookup rules, and
   sanitises the naming parts; an error message otherwise), and `apply`
-  (walks a reply in path order, refills lookup tables, applies marks,
-  returns `[index, plugin_instance, type_instance, number]`). A path entry
+  (refills lookup tables first, then walks each shared root `Path` once
+  for the value paths below it, applies marks, returns `[index,
+  plugin_instance, type_instance, number]` in path order). A path entry
   with a mistake gets `[index, message]` in `errors`, also on a failed
   call. The
   script calls targets with `ubus.defer` (never blocking rpcd), keeps the
