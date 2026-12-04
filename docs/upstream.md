@@ -55,8 +55,8 @@ To copy into the pull request (adapt the tested list to your own runs):
 >   publishing `collectd.ubus`, which calls the objects (deferred, so rpcd
 >   never waits), applies the paths and lookups, and returns numbers, one
 >   request per interval for all its calls; the C side keeps config,
->   scheduling and dispatch. Only local root
->   (collectd) may call it.
+>   scheduling and dispatch. Only local root (collectd) may call it, and
+>   it refuses methods that change the system (set, reboot, exec, ...).
 > - `Makefile`: new collectd-mod-ubus (libubus, libubox, libblobmsg-json,
 >   rpcd, rpcd-mod-ucode, ucode-mod-ubus, ucode-mod-uloop, ucode-mod-log); an
 >   install hook in BuildPlugin for the two ucode files; postinst restarts

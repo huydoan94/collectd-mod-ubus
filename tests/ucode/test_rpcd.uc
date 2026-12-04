@@ -202,6 +202,26 @@ f.during = () => f.defers[length(f.defers) - 1].done(0, { x: 2 });
 eq('reentrant: all done during the handler, answered at once',
    read(request(read_args([ usteer() ]))), { values: [ [ 0, 'q', 'x', 2 ] ], calls: [ [ 0, false ] ] });
 
+// A call that changes the system is not made: each of its paths gets the
+// refusal as its error, its status is PERMISSION_DENIED; the other calls
+// of the read run.
+f = fake(); read = load();
+r = request(read_args([ { object: 'system', method: 'reboot', paths: [ x(), { lookup: 'n.name', path: '*.name' } ] },
+                        usteer({ paths: [ x() ] }) ]));
+read(r);
+eq('refused: not called', map(f.defers, (d) => d.object), [ 'usteer' ]);
+f.defers[0].done(0, { x: 7 });
+let why = 'calling system reboot is refused: it may change the system; collectd-mod-ubus only reads';
+eq('refused: errors, status, others run', r.replies, [ [ {
+	values: [ [ 2, 'q', 'x', 7 ] ],
+	calls: [ [ status('PERMISSION_DENIED'), false ], [ 0, false ] ],
+	errors: [ [ 0, why ], [ 1, why ] ]
+}, 0 ] ]);
+eq('refused alone: answered at once', read(request(read_args([ { object: 'file', method: 'exec', paths: [ x() ] } ]))),
+   { values: [], calls: [ [ status('PERMISSION_DENIED'), false ] ],
+     errors: [ [ 0, 'calling file exec is refused: it may change the system; collectd-mod-ubus only reads' ] ] });
+eq('refused: still not called', length(f.defers), 1);
+
 // Calls are told apart by object, method and args.
 f = fake(); read = load();
 r = request(read_args([ usteer({ args: { n: 1 } }), usteer({ args: { n: 2 } }), usteer({ method: 'n' }) ]));

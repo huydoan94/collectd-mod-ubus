@@ -814,6 +814,15 @@ $q
       Type \"gauge\"
     </Value>
   </Query>" 'a\.\.b'
+	# A method that changes the system is refused by rpcd, never called.
+	bad '  <Query "q">
+    Object "test"
+    Method "reboot"
+    <Value>
+      Path "x"
+      Type "gauge"
+    </Value>
+  </Query>' 'calling test reboot is refused: it may change the system'
 	bad "$q
     <Value>
       Path \"[\\\"a\"

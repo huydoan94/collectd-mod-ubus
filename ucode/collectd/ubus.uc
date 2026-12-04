@@ -103,6 +103,20 @@ export function caller_allowed(request) {
 		request?.args?.ubus_rpc_session == null;
 }
 
+// Methods that change the system, by name: a verb, then "_", an upper-case
+// letter or the end (set_config, setPassword, reboot), or an action suffix
+// (rrm_nr_set, link_measurement_req).
+const CHANGES = /^(set|unset|add|del|delete|remove|rename|order|update|reload|restart|reconfigure|start|stop|kill|signal|exec|write|commit|apply|confirm|rollback|revert|reboot|sysupgrade|switch|create|destroy|grant|revoke|login|logout|notify|wps|bss_transition|event|init|up|down|renew|flush|clear|reset|trigger|scan|prepare|watchdog)([_A-Z]|$)|_(set|req|request)$/;
+
+// read is for collecting: rpcd would run a call that changes the system
+// as root at every interval. Returns why c is refused, or null. Known
+// verbs only: not a complete list.
+export function call_refused(object, method) {
+	if (match(method, CHANGES) || (object == 'service' && method == 'state'))
+		return `calling ${object} ${method} is refused: it may change the system; collectd-mod-ubus only reads`;
+	return null;
+}
+
 // Calls cb(keys, leaf) for every leaf reached; keys: what each "*" matched.
 function walk(node, steps, depth, keys, cb) {
 	if (depth == length(steps))

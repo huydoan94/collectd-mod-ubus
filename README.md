@@ -354,7 +354,11 @@ ubus object `collectd.ubus`: it calls the services, picks the numbers out
 of their replies with your paths, keeps the host-name tables, applies
 the marks and names each number's series. The collectd plugin sends it
 your queries and records the numbers it returns. Only collectd (local root) may use `collectd.ubus`;
-other users and web sessions are refused.
+other users and web sessions are refused. Methods that change the system
+are refused too (names starting with a verb such as `set`, `add`, `del`,
+`reboot`, `exec`, `up` or `down`, or ending in `_set` or `_req`): the
+query is dropped with "calling OBJECT METHOD is refused". The list is not
+complete, so treat write access to collectd's configuration like root.
 
 ### Calls
 

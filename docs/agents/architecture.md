@@ -18,7 +18,10 @@ per interval: `2026-12-04-one-read-per-interval-design.md`.
   call. The
   script calls targets with `ubus.defer` (never blocking rpcd), keeps the
   lookup tables between reads, and serves local root only (not
-  `ubus_rpc_session` callers). Path syntax history:
+  `ubus_rpc_session` callers). It refuses calls whose method looks like it
+  changes the system (`call_refused()` in the module: verb prefixes and
+  `_set`/`_req` suffixes, `service state`): their paths get the refusal as
+  errors, so the plugin drops those queries. Path syntax history:
   `2026-11-29-bracket-paths-design.md`,
   `2026-12-01-root-paths-marks-shared-calls-design.md`.
 - `src/ubus.c` is the collectd plugin: config (unchanged options), call

@@ -14,7 +14,7 @@
 import { connect, error, guard as ubus_guard } from 'ubus';
 import { timer, guard as uloop_guard } from 'uloop';
 import { syslog, LOG_ERR } from 'log';
-import { prepare, apply, caller_allowed } from 'collectd.ubus';
+import { prepare, apply, caller_allowed, call_refused } from 'collectd.ubus';
 
 // Without a guard, an exception in a callback ends rpcd's loop.
 function report(e) {
@@ -140,8 +140,9 @@ return {
 				let r = { request, entries: [], done: [], errors: [], pending: 0, starting: true };
 				for (let i, c in a.calls) {
 					let e = { offset: index, lookups: [], values: [] };
+					let refused = call_refused(c.object, c.method);
 					for (let entry in c.paths) {
-						let p = prepared(entry, known, a.lookups);
+						let p = refused ? { error: refused } : prepared(entry, known, a.lookups);
 						if (p.error)
 							push(r.errors, [ index, p.error ]);
 						let ok = p.error ? null : p;
@@ -149,9 +150,13 @@ return {
 						push(e.values, ok?.lookup == null ? ok : null);
 						index++;
 					}
+					push(r.entries, e);
+					if (refused) {
+						r.done[i] = { code: UBUS_STATUS_PERMISSION_DENIED, late: false };
+						continue;
+					}
 					let key = sprintf('%J', [ c.object, c.method, c.args ?? {} ]);
 					let state = e.state = calls[key] ??= { running: false, waiters: [], late: null };
-					push(r.entries, e);
 					if (state.late != null) {
 						r.done[i] = { ...state.late, late: true };
 						state.late = null;
