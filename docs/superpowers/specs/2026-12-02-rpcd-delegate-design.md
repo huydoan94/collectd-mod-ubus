@@ -14,8 +14,8 @@ returns `[index, plugin_instance, type_instance, number]` plus `errors:
 the first read and drops its query, and two values with one series name
 are not detected. rpcd keeps at most one call running per object, method
 and args, and a reply that comes after the caller's wait is returned by
-the next read with `late: true`. A path is keys joined with dots or a
-JSON list of keys; jsonfilter's forms are not supported.
+the next read with `late: true`. Paths are parsed with one regular
+expression; a double-quoted key is read as a JSON string.
 
 ## Why
 

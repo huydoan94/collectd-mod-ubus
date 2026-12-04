@@ -115,7 +115,7 @@
  #	SocketGroup "collectd"
 --- a/src/collectd.conf.pod
 +++ b/src/collectd.conf.pod
-@@ -10043,6 +10043,148 @@ matched.
+@@ -10043,6 +10043,150 @@ matched.
  
  =back
  
@@ -201,9 +201,10 @@
 +=item B<Path> I<Key.Key...>
 +
 +Keys from the top of the reply to a number, separated by dots; array elements
-+are selected by index (C<clients.0.signal>). For keys that contain a dot,
-+C<[>, C<]>, C<{> or C<}>, the path is a JSON list of keys instead:
-+C<Path "[\"hostapd.phy1-ap0\",\"*\",\"signal\"]">. A key may be
++are selected by index (C<clients.0.signal>). A key that contains a dot or a
++C<[> is written in brackets and quotes, as with B<jsonfilter>:
++C<Path "[\"hostapd.phy1-ap0\"].*.signal">. B<jsonfilter>'s C<@.> prefix,
++C<[0]> and C<[*]> work too; its filters and unions do not. A key may be
 +B<*>: it matches every key of a table, or every element of an array, at that
 +level, and the matched key is appended to the plugin instance
 +(C<radio-phy0>). With several B<*>, every matched key is appended, in path
@@ -215,8 +216,9 @@
 +B<*> matched with a name from the lookup I<Name> of query I<Query>, compared
 +ignoring case; keys without a name stay. Example:
 +C<*.*{names.name}.signal> names each client by its host name. Several B<*>
-+can carry marks. The reference is split at its last dot. In a JSON list, a
-+mark is the key C<"*{names.name}">.
++can carry marks. The reference is split at its last dot. A B<{> ends a key
++like a dot; a key containing one is written in brackets (C<["a{b"]>), and a
++mark after anything but B<*> is an error.
 +
 +=item B<Type> I<Type>
 +

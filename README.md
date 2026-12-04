@@ -137,9 +137,9 @@ them, one graph each. For example, a reply like
 with the path `radios.*.load` gives two series, one for `phy0` and one for
 `phy1`. Radios or clients that appear later are picked up by themselves.
 
-**Keys with dots in their name:** write the path as a JSON list of keys
-instead. usteer, for example, groups its clients by access point, and the
-access point names contain dots:
+**Keys with dots in their name** go in brackets and quotes, as with
+OpenWrt's `jsonfilter` tool. usteer, for example, groups its clients by
+access point, and the access point names contain dots:
 
 ```sh
 ubus call usteer connected_clients
@@ -149,7 +149,7 @@ ubus call usteer connected_clients
 | You want | Path |
 | --- | --- |
 | signal of every client on every access point | `*.*.signal` |
-| signal of every client on `hostapd.phy1-ap0` only | `["hostapd.phy1-ap0","*","signal"]` |
+| signal of every client on `hostapd.phy1-ap0` only | `["hostapd.phy1-ap0"].*.signal` |
 
 `hostapd.phy1-ap0.*.signal` would not work: the plugin would look for a key
 called `hostapd`.
@@ -328,15 +328,18 @@ LoadPlugin ubus
 ### Path rules
 
 - Keys are joined with dots; `*` takes every key or list entry at that
-  level, and a path may hold several `*`. A key of digits selects a list
-  entry (`clients.0.signal`).
-- A path that starts with `[` is a JSON list of keys, for keys that hold a
-  `.`, `[`, `]`, `{` or `}`: `["hostapd.phy1-ap0","*","signal"]`. Numbers
-  select list entries. In UCI, write it without spaces.
-- `*{query.table}` is a mark: a `*` whose matched key is renamed from that
-  table, split at its last dot. A path can carry several marks.
-- jsonfilter's `@`/`$` prefix and brackets (`@.a`, `a[0]`) are not paths
-  here: such a path is a configuration error.
+  level, and a path may hold several `*`.
+- Brackets select one key or entry: `["key.with.dots"]` or
+  `['key']`, `[0]`, `[*]`, with nothing else inside the brackets.
+- A path may start with `@` or `$` as in jsonfilter (`@.memory.free`).
+- jsonfilter's filters (`[@.x > 1]`) and lists of keys (`[a,b]`) are not
+  supported: such a path is a configuration error.
+- A key in double quotes is a JSON string (`\"`, `\\`, `\u00e9`); a key
+  in single quotes is taken as written and cannot hold a backslash.
+- `{` right after a `*` starts a mark `{query.table}`, split at its last
+  dot; a mark anywhere else is an error, and a key that contains `{` goes
+  in brackets (`["a{b"]`). A path can carry several marks, each on its own
+  `*`.
 - A lookup's path needs exactly one `*` (the key the names are looked up
   by) and no marks.
 - Give each value its own series name (with `TypeInstance` if needed):

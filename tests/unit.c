@@ -184,7 +184,7 @@ static void fixture_init(fixture_t *f) {
   sv[1].type_instance = strdup("btm");
   value_make(&sv[2], "a.b", "gauge");
   sv[2].plugin_instance = strdup("radio");
-  value_make(&lv[0], "measurements.*.rssi", "signal_power");
+  value_make(&lv[0], "measurements[*].rssi", "signal_power");
   qs[0]->values_num = 1;
   qs[1]->values_num = 3;
   qs[2]->values_num = 1;
@@ -237,7 +237,7 @@ static void request_flow(void) {
       "{\"path\":\"*.*.btm\",\"base\":\"sta\",\"type\":\"gauge\",\"ti\":"
       "\"btm\"},"
       "{\"path\":\"a.b\",\"base\":\"radio\",\"type\":\"gauge\"},"
-      "{\"root\":\"*.*{names.name}\",\"path\":\"measurements.*.rssi\","
+      "{\"root\":\"*.*{names.name}\",\"path\":\"measurements[*].rssi\","
       "\"base\":\"lm\",\"type\":\"signal_power\"}],"
       "\"lookups\":[\"names.name\"],\"wait\":2000}"));
   const ubus_slot_t *slots = calls[1]->slots;

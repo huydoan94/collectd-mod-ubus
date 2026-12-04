@@ -3,63 +3,50 @@
 // collectd.ubus: the path syntax, lookups and marks of collectd-mod-ubus,
 // used by its rpcd script (/usr/share/rpcd/ucode/collectd-ubus).
 //
-// A path is the keys to a number, joined with "." (memory.free), or, for
-// keys that hold a ".", a JSON list of them (["hostapd.phy1-ap0", "*",
-// "signal"]). "*" takes every key or list entry; "*{query.lookup}" also
-// renames the key it matched with its name from that lookup's table. A key
-// of digits also selects a list entry.
+// Path syntax: jsonfilter's (-e), without filters or unions.
+//   [ "@" | "$" ] steps; a step is "." key, "[*]", "[N]", '["key"]' or
+//   "['key']"; the first key of a path without "@"/"$" takes no dot.
+//   A key "*" (or "[*]") takes every key or list entry; a key of digits
+//   also selects a list entry. "{query.lookup}" right after such a step is
+//   a mark: the key it matched is renamed from that lookup's table.
 'use strict';
 
-// One key of a path as a step; json: from the JSON list form, where any
-// key is literal except "*" and "*{…}".
-function step(key, json) {
-	let mark = match(key, /^\*\{(.*)\}$/)?.[1], dot = rindex(mark ?? '', '.');
-
-	if (key == '*')
-		return { kind: 'any', key };
-	if (mark != null && (dot <= 0 || dot == length(mark) - 1))
-		return { error: `mark "${key}" must be *{query.lookup}` };
-	if (mark != null)
-		return { kind: 'any', key: '*', mark };
-	if (key == '' && !json)
-		return { error: 'empty key' };
-	if (!json && match(key, /[][]|[{]|[}]/))
-		return { error: `key "${key}": "[", "]", "{" and "}" only in the JSON list form, or as *{query.lookup}` };
-	return { kind: 'key', key };
-}
+const STEP = /\[\*\]|\[[0-9]+\]|\["([^"\\]|\\.)*"\]|\['[^'\\]*'\]|\.?[^.[{]+|\{[^}]*\}/g;
 
 // Parses a path; returns { steps } or { error }.
 export function parse(path) {
-	let keys, json_form = substr(path, 0, 1) == '[', steps = [];
+	let pos = match(path, /^[@$][.[]/) ? 1 : 0, steps = [];
+	let fail = (what) => ({ error: `${what ?? `unexpected "${substr(path, pos, 1)}"`} at offset ${pos}` });
 
 	if (path == '')
 		return { error: 'empty path' };
-	if (match(path, /^[@$][.\[]/))
-		return { error: 'no "@" or "$" prefix: start with the first key' };
-	if (json_form) {
-		try {
-			keys = json(path);
-		} catch (e) {
-			return { error: `not a JSON list of keys: ${e.message}` };
+	for (let m in match(substr(path, pos), STEP) ?? []) {
+		let t = m[0], c = substr(t, 0, 1), last = steps[length(steps) - 1], key;
+
+		// A step must start where the last one ended; a dot-less key only
+		// at the start.
+		if (substr(path, pos, length(t)) != t ||
+		    (c != '[' && c != '{' && (c == '.') == (pos == 0)))
+			return fail();
+		if (c == '{') {
+			let dot = rindex(t, '.');
+			if (last?.kind != 'any' || last.mark != null)
+				return fail('a mark needs a "*" before it');
+			if (dot <= 1 || dot >= length(t) - 2)
+				return fail('mark must be "query.lookup"');
+			last.mark = substr(t, 1, length(t) - 2);
+		} else {
+			if (substr(t, 0, 2) == '["')
+				try { key = json(substr(t, 1, length(t) - 2)); } catch { return fail(); }
+			else if (c == '[')
+				key = trim(substr(t, 1, length(t) - 2), "'");
+			else
+				key = c == '.' ? substr(t, 1) : t;
+			push(steps, { kind: key == '*' && t != '["*"]' && t != "['*']" ? 'any' : 'key', key });
 		}
-	} else {
-		keys = map(match(path, /\*\{[^}]*\}|[^.]+/g) ?? [], (m) => m[0]);
-		if (join('.', keys) != path)
-			return { error: 'empty key, or text right after a mark' };
+		pos += length(t);
 	}
-	if (!length(keys))
-		return { error: 'empty path' };
-	for (let k in keys) {
-		if (type(k) == 'int' && k >= 0)
-			k = '' + k;
-		if (type(k) != 'string')
-			return { error: 'not a JSON list of keys: only strings and indexes' };
-		let r = step(k, json_form);
-		if (r.error)
-			return r;
-		push(steps, r);
-	}
-	return { steps };
+	return pos < length(path) ? fail() : { steps };
 }
 
 // Characters outside [A-Za-z0-9._-] become "_", so keys such as MAC

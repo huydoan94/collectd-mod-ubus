@@ -43,8 +43,8 @@ eq('wildcards', apply(usteer, prep([ '*.*.signal' ]), t), [
 	[ 0, 'q-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01', 'signal', -61 ],
 	[ 0, 'q-hostapd.phy1-ap0-aa_bb_cc_dd_ee_02', 'signal', -70.5 ],
 ]);
-eq('JSON list, index, booleans, strings skipped', apply(usteer, prep([
-	'["hostapd.phy1-ap0", "aa:bb:cc:dd:ee:01", "measurements", 1, "rssi"]',
+eq('brackets, index, booleans, strings skipped', apply(usteer, prep([
+	'["hostapd.phy1-ap0"]["aa:bb:cc:dd:ee:01"].measurements[1].rssi',
 	'*.*.btm',
 	'*.*.name',
 	'*.*.measurements.0.rssi',
@@ -56,12 +56,12 @@ eq('JSON list, index, booleans, strings skipped', apply(usteer, prep([
 	[ 3, 'q-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01', 'rssi', -55 ],
 	[ 3, 'q-hostapd.phy1-ap0-aa_bb_cc_dd_ee_02', 'rssi', -72 ],
 ]);
-eq('array wildcard keys', apply(usteer, prep([ '*.*.measurements.*.rssi' ]), t), [
+eq('array wildcard keys', apply(usteer, prep([ '*.*.measurements[*].rssi' ]), t), [
 	[ 0, 'q-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01-0', 'rssi', -55 ],
 	[ 0, 'q-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01-1', 'rssi', -60 ],
 	[ 0, 'q-hostapd.phy1-ap0-aa_bb_cc_dd_ee_02-0', 'rssi', -72 ],
 ]);
-eq('root and leaf', apply(usteer, prep([ { root: '*.*', path: 'signal' }, { root: '["hostapd.phy0-ap0", "*", "signal"]' } ]), t), [
+eq('root and leaf', apply(usteer, prep([ { root: '*.*', path: 'signal' }, { root: '@["hostapd.phy0-ap0"].*.signal' } ]), t), [
 	[ 0, 'q-hostapd.phy0-ap0-aa_bb_cc_dd_ee_04', 'signal', -26 ],
 	[ 0, 'q-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01', 'signal', -61 ],
 	[ 0, 'q-hostapd.phy1-ap0-aa_bb_cc_dd_ee_02', 'signal', -70.5 ],
@@ -73,10 +73,10 @@ eq('a null entry is skipped', apply({ x: 1 }, [ null, ...prep([ 'x' ]) ], t), [ 
 // is the last key that is not "*", unless it repeats the type.
 let sys = { load: [ 1, 2 ], memory: { free: 5 }, 'a b': { 'é': 3 } };
 eq('names', apply(sys, prep([
-	'load.1',
+	'load[1]',
 	{ path: 'memory.free', type: 'memory' },
 	{ path: 'memory.free', type: 'free' },
-	{ path: 'load.*' },
+	{ path: 'load[*]' },
 	{ path: '*.*', base: 'my query', ti: 'x y' },
 ]), t), [
 	[ 0, 'q', '1', 2 ],
@@ -103,7 +103,7 @@ eq('marks rename', apply(usteer, prep([ '*.*{names.name}.signal' ]), tables), [
 ]);
 eq('mark on the first *, no name there', apply(usteer, prep([ '*{names.name}.*.signal' ]), tables)[1],
 	[ 0, 'q-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01', 'signal', -61 ]);
-eq('mark before an index *', apply(usteer, prep([ '*.*{names.name}.measurements.*.rssi' ]), tables)[0],
+eq('mark before an index *', apply(usteer, prep([ '*.*{names.name}.measurements[*].rssi' ]), tables)[0],
 	[ 0, 'q-hostapd.phy1-ap0-phone-1.lan-0', 'rssi', -55 ]);
 eq('empty table keeps keys', apply(usteer, prep([ '*.*{other.name}.signal' ]), tables)[1],
 	[ 0, 'q-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01', 'signal', -61 ]);
@@ -114,4 +114,4 @@ let fresh = {};
 eq('lookup then mark in one reply', apply(both, prep([ { path: '*.name', lookup: 'q.name' }, '*{q.name}.signal' ]), fresh),
 	[ [ 1, 'q-tv_lan', 'signal', -40 ] ]);
 eq('a new reply replaces the table', (apply({}, prep([ { path: '*.name', lookup: 'q.name' } ]), fresh), fresh['q.name']), {});
-eq('huge index matches nothing', apply({ a: [ 1, 2 ] }, prep([ 'a.99999999999999999999' ]), {}), []);
+eq('huge index matches nothing', apply({ a: [ 1, 2 ] }, prep([ 'a[99999999999999999999]' ]), {}), []);

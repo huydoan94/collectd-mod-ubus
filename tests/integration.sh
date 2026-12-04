@@ -209,11 +209,11 @@ case_brackets() {
     Object "usteer"
     Method "get"
     <Value>
-      Path "[\"hostapd.phy1-ap0\", \"*\", \"signal\"]"
+      Path "[\"hostapd.phy1-ap0\"].*.signal"
       Type "signal_power"
     </Value>
     <Value>
-      Path "[\"hostapd.phy1-ap0\", \"*\", \"roam-state-machine\", \"kick-count\"]"
+      Path "@[\"hostapd.phy1-ap0\"][*][\"roam-state-machine\"]['"'"'kick-count'"'"']"
       Type "gauge"
     </Value>
     <Value>
@@ -576,7 +576,7 @@ case_shared_call() {
     Method "get"
     Path "*.*"
     <Value>
-      Path "measurements.*.rssi"
+      Path "measurements[*].rssi"
       Type "signal_power"
     </Value>
   </Query>'
@@ -651,7 +651,7 @@ case_rpcd_methods() {
 	r=$(u call collectd.ubus read "{\"object\": \"test\", \"method\": \"get\", \"paths\": [$free, $load]}" | tr -d ' \n\t')
 	[ "$r" = '{"values":[[0,"q","free",4096],[1,"q-phy0","load",12],[1,"q-phy1","load",40]]}' ] || fail "read: $r"
 	r=$(u call collectd.ubus read "{\"object\": \"test\", \"method\": \"get\", \"paths\": [$free, {\"path\": \"a..b\", \"base\": \"q\", \"type\": \"gauge\"}, \"x\"]}" | tr -d ' \n\t')
-	[ "$r" = '{"values":[[0,"q","free",4096]],"errors":[[1,"invalidPath\"a..b\":emptykey,ortextrightafteramark"],[2,"invalidpathentry"]]}' ] ||
+	[ "$r" = '{"values":[[0,"q","free",4096]],"errors":[[1,"invalidPath\"a..b\":unexpected\".\"atoffset1"],[2,"invalidpathentry"]]}' ] ||
 		fail "read with bad paths: $r"
 	u call collectd.ubus read '{"object": "names", "method": "get", "paths": [{"path": "*.name", "lookup": "names.name"}], "lookups": ["names.name"]}' >/dev/null
 	r=$(u call collectd.ubus read '{"object": "test", "method": "get", "paths": [{"path": "radios.*{names.name}.load", "base": "q", "type": "percent"}], "lookups": ["names.name"]}' | tr -d ' \n\t')
@@ -660,7 +660,7 @@ case_rpcd_methods() {
 	echo "$r" | grep -q 'Permission denied' || fail "web session not refused: $r"
 	r=$(u call collectd.ubus read '{"object": "nosuch", "method": "get", "paths": [{"path": "a..b"}]}')
 	echo "$r" | grep -q 'Not found' || fail "missing object: $r"
-	echo "$r" | grep -q 'empty key, or text right after a mark' || fail "path errors not sent with a failure: $r"
+	echo "$r" | grep -q 'unexpected .* at offset 1' || fail "path errors not sent with a failure: $r"
 	r=$(u call collectd.ubus read '{"object": "test", "method": "get", "paths": "a"}')
 	echo "$r" | grep -q 'Invalid argument' || fail "paths not a list: $r"
 	u -t 10 call collectd.ubus read "{\"object\": \"test\", \"method\": \"slow\", \"args\": {\"ms\": 3000}, \"paths\": [$up]}" >"$dir/slow.out" &
@@ -739,7 +739,7 @@ $q
       Path \"[\\\"a\"
       Type \"gauge\"
     </Value>
-  </Query>" 'not a JSON list of keys'
+  </Query>" 'unexpected "\[" at offset 0'
 	bad '  <Query "q">
     Method "get"
     <Value>
@@ -767,20 +767,20 @@ $q
       Path \"signal{names.name}\"
       Type \"gauge\"
     </Value>
-  </Query>" 'key "signal{names": "\[", "\]", "{" and "}" only in the JSON list form'
+  </Query>" 'a mark needs a "\*" before it at offset 6'
 	bad "$q
     <Value>
       Path \"*{names}.x\"
       Type \"gauge\"
     </Value>
-  </Query>" 'mark "\*{names}" must be \*{query.lookup}'
+  </Query>" 'mark must be "query.lookup" at offset 1'
 	bad "$q
     Path \"*\"
     <Value>
-      Path \"@.x\"
+      Path \"x..y\"
       Type \"gauge\"
     </Value>
-  </Query>" 'below the query.s Path "\*"): no "@" or "\$" prefix'
+  </Query>" 'below the query.s Path "\*"): unexpected "\." at offset 1'
 	bad "$q
     <Value n>
       Path \"*.*.name\"

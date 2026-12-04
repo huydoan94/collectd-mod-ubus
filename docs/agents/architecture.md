@@ -6,7 +6,7 @@ Design of the current split: `docs/superpowers/specs/2026-12-02-rpcd-delegate-de
 - Two parts. `ucode/rpcd/collectd-ubus` is an rpcd ucode script publishing
   ubus object `collectd.ubus` (one method, `read`); `ucode/collectd/ubus.uc`
   (module `collectd.ubus`) holds its pure logic: the path syntax (dot keys,
-  or a JSON list of keys read by `json()`, marks `*{query.lookup}`,
+  jsonfilter's `@`, `["…"]`, `[N]`, `[*]`, marks `{query.lookup}` on `*`,
   leaf paths below a query `Path`), `prepare` (parses one path entry,
   checks marks against the configured lookups and the lookup rules, and
   sanitises the naming parts; an error message otherwise), and `apply`
