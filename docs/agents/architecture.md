@@ -1,7 +1,8 @@
 # Architecture
 
 Design of the current split: `docs/superpowers/specs/2026-12-02-rpcd-delegate-design.md`
-(the all-C version before it is on branch `legacy`, tag v0.1.0).
+(the all-C version before it is on branch `legacy`, tag v0.1.0); one read
+per interval: `2026-12-04-one-read-per-interval-design.md`.
 
 - Two parts. `ucode/rpcd/collectd-ubus` is an rpcd ucode script publishing
   ubus object `collectd.ubus` (one method, `read`); `ucode/collectd/ubus.uc`
@@ -21,26 +22,33 @@ Design of the current split: `docs/superpowers/specs/2026-12-02-rpcd-delegate-de
   `2026-11-29-bracket-paths-design.md`,
   `2026-12-01-root-paths-marks-shared-calls-design.md`.
 - `src/ubus.c` is the collectd plugin: config (unchanged options), call
-  groups (same Object, Method, Args and interval form one `ubus_call_t`,
-  one read callback each), one `read` request per call
-  (`call_request_build()`: each path with its naming parts `base`, `type`,
-  `ti`, or its `lookup`; every configured lookup; `wait`; path index ->
-  query and value in `slots`), and `read_reply()` dispatching the values
-  and logging each error once: the query is dropped and the request
-  rebuilt without it. Two values with one series name are not detected
+  groups (same Object, Method, Args and interval form one `ubus_call_t`),
+  read groups (every call of one interval forms one `ubus_read_t`, one
+  read callback, one `read` request: `read_request_build()`: `calls`, each
+  with its paths and their naming parts `base`, `type`, `ti`, or a
+  `lookup`; every configured lookup; `wait`; path index, counted across
+  the calls -> query and value in `slots`; call index -> call in `sent`),
+  and `read_reply()` dispatching the values, taking each call's
+  `[status, late]` (logged per call by `call_log()`) and logging each
+  error once: the query is dropped and the request rebuilt without it. Two values with one series name are not detected
   (collectd logs "Value too old"). Every reply attribute is validated
   (`blobmsg_check_attr`).
-- Side effects: one shared `ubus_context` guarded by one mutex. Each call
+- Side effects: one shared `ubus_context` guarded by one mutex. Each read
   keeps rpcd's object id with the connection it was looked up on
-  (`ubus_conn`) and looks up again only on "Not found" (rpcd restarted, or
-  a missing target) or after a reconnect: `ubus_lookup_id()` has no
+  (`ubus_conn`) and looks up again only on "Not found" (rpcd restarted)
+  or after a reconnect: `ubus_lookup_id()` has no
   timeout. A read is one synchronous `ubus_invoke()` of rpcd's `read`
   with `Timeout`. The script keeps at most one call running per object,
-  method and args: a read joins a running call, and a reply that comes
-  after the caller's `wait` is kept and returned at once by the next read
-  with `late: true` (also for a read that joined an earlier read's call);
-  C logs recovery only for replies that are not late. ucode's deferred
-  calls time out after 30 s.
+  method and args, with every read waiting for it (reads of two intervals
+  can share one): a read joins a running call; it is answered when its
+  calls are done or by a uloop timer just before the caller's `wait`
+  (calls still running: `UBUS_STATUS_TIMEOUT`); a reply no read waits for
+  is kept and returned by the next read as late (so is a reply to a call
+  an earlier read started); C logs recovery only for replies that are not
+  late. `defer()` runs arriving replies while it looks an object up, so a
+  read is answered only after all its calls are started. Lookup paths of
+  all calls are applied before values. ucode's deferred calls time out
+  after 30 s.
 - Tests: `tests/unit.c` includes `src/ubus.c` (request building, errors
   dropping queries, reply dispatch, malformed and random replies under ASan);
   `tests/ucode/` tests the module with the host ucode; `tests/

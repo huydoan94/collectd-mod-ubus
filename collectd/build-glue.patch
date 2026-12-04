@@ -154,7 +154,7 @@
 +
 +=item B<Timeout> I<Milliseconds>
 +
-+How long to wait for each reply. Must be shorter than the query's interval.
++How long to wait for the calls of each interval. Must be shorter than the query's interval.
 +Default: B<2000>.
 +
 +=item E<lt>B<Query> I<Name>E<gt>

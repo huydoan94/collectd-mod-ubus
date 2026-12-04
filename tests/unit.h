@@ -23,6 +23,7 @@ typedef struct {
   double gauge;
   long long derive;
   unsigned long long counter;
+  cdtime_t interval;
 } stub_dispatch_t;
 
 extern stub_dispatch_t stub_dispatches[STUB_MAX];

@@ -40,7 +40,8 @@ from the official feed keep working alongside.
   SDK of your release; see [Building it yourself](#building-it-yourself).
 
 The plugin works through rpcd, OpenWrt's ubus helper that LuCI also uses,
-so it needs rpcd's ucode support (`rpcd-mod-ucode`, `ucode-mod-ubus`);
+so it needs rpcd's ucode support (`rpcd-mod-ucode`, `ucode-mod-ubus`,
+`ucode-mod-uloop`);
 apk installs them from the official feed by itself. Installing restarts
 rpcd once, which signs out anyone logged in to LuCI.
 
@@ -279,7 +280,7 @@ collectd and its other plugins keep running.
 ```
 config plugin 'ubus'
 	option enable '1'
-	option Timeout '2000'          # ms to wait per call, default 2000
+	option Timeout '2000'          # ms to wait for each interval's calls, default 2000
 	option Socket '/var/run/ubus/ubus.sock'   # default: the usual socket
 
 config ubus_query 'eth0'          # the section name is the query name
@@ -360,14 +361,19 @@ other users and web sessions are refused.
 - Each query is one ubus call per interval. Queries with the same object,
   method, `args` and interval share one call, and each reads the reply in
   its own way; the log says so at start.
+- All calls of one interval go to rpcd in one message, which rpcd answers
+  with all their numbers once the calls are done, or just before
+  `Timeout` with those that are: a slow service does not hold up the
+  others. Host-name lookups are applied first, so names are current in
+  the same interval.
 - A call never runs twice at once: rpcd keeps at most one running per
   object, method and `args`. An answer that comes after `Timeout` is kept
   by rpcd and its values are recorded at the next read; after 30 s without
   an answer the call is given up and the next read sends a new one.
 - rpcd calls the service without waiting on it, so a slow service never
   holds up rpcd or LuCI.
-- The plugin looks rpcd's object up once and remembers it, so it sends at
-  most one message per call and interval.
+- The plugin looks rpcd's object up once and remembers it, so it sends one
+  message per interval.
 
 ## Building it yourself
 

@@ -30,6 +30,7 @@ maintainer's.
   to a 3 s method at 1 s interval).
 - Known limit: `ubus_lookup_id()` and connecting have no timeout in libubus;
   they now run only at the first read, after a reconnect or "Not found".
-- Deferred minors: queries share one lock, so slow queries can make others
-  wait several timeouts; a change of failure kind is not logged again until
-  recovery; reconnects are not logged.
+- Deferred minors: reads of different intervals share one lock, so one can
+  wait for another's Timeout (calls of one interval are one read, answered
+  by rpcd at the deadline with what is done); a change of failure kind is
+  not logged again until recovery; reconnects are not logged.

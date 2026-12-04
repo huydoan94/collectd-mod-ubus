@@ -93,6 +93,7 @@ int plugin_dispatch_values(value_list_t const *vl) {
   d->gauge = value->gauge;
   d->derive = (long long)value->derive;
   d->counter = (unsigned long long)value->counter;
+  d->interval = vl->interval;
   return 0;
 }
 

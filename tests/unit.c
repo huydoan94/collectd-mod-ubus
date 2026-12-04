@@ -120,30 +120,46 @@ static void same_call_rules(void) {
   blob_buf_free(&b.args);
 }
 
-static void calls_grouping(void) {
-  ubus_query_t q[4] = {
-      {.name = "sta", .object = "usteer", .method = "get"},
-      {.name = "other", .object = "usteer", .method = "local"},
-      {.name = "lm", .object = "usteer", .method = "get"},
-      {.name = "names", .object = "usteer", .method = "get"},
-  };
-
-  for (int i = 0; i < 4; i++) {
-    blob_buf_init(&q[i].args, 0);
-    q[i].interval = TIME_T_TO_CDTIME_T(1);
-    EXPECT(calls_add(&q[i]) == 0);
-  }
-  EXPECT(calls_num == 2);
-  if (calls_num == 2) {
-    EXPECT(calls[0]->queries_num == 3 && calls[0]->queries[1] == &q[2]);
-    EXPECT(strcmp(calls[0]->label, "queries \"sta\", \"lm\", \"names\"") == 0);
-    EXPECT(strcmp(calls[1]->label, "query \"other\"") == 0);
-  }
+/* Frees the calls and reads calls_add() made. */
+static void calls_reset(void) {
+  for (size_t i = 0; i < reads_num; i++)
+    read_free(reads[i]);
+  sfree(reads);
+  reads_num = 0;
   for (size_t i = 0; i < calls_num; i++)
     call_free(calls[i]);
   sfree(calls);
   calls_num = 0;
-  for (int i = 0; i < 4; i++)
+}
+
+/* Queries asking the same share a call; calls of one interval share a
+ * read. */
+static void calls_grouping(void) {
+  ubus_query_t q[5] = {
+      {.name = "sta", .object = "usteer", .method = "get"},
+      {.name = "other", .object = "usteer", .method = "local"},
+      {.name = "lm", .object = "usteer", .method = "get"},
+      {.name = "names", .object = "usteer", .method = "get"},
+      {.name = "slow", .object = "usteer", .method = "get"},
+  };
+
+  for (int i = 0; i < 5; i++) {
+    blob_buf_init(&q[i].args, 0);
+    q[i].interval = TIME_T_TO_CDTIME_T(i == 4 ? 30 : 1);
+    EXPECT(calls_add(&q[i]) == 0);
+  }
+  EXPECT(calls_num == 3 && reads_num == 2);
+  if (calls_num == 3 && reads_num == 2) {
+    EXPECT(calls[0]->queries_num == 3 && calls[0]->queries[1] == &q[2]);
+    EXPECT(strcmp(calls[0]->label, "queries \"sta\", \"lm\", \"names\"") == 0);
+    EXPECT(strcmp(calls[1]->label, "query \"other\"") == 0);
+    EXPECT(reads[0]->calls_num == 2 && reads[0]->calls[1] == calls[1] &&
+           reads[0]->interval == TIME_T_TO_CDTIME_T(1));
+    EXPECT(reads[1]->calls_num == 1 && reads[1]->calls[0] == calls[2] &&
+           reads[1]->interval == TIME_T_TO_CDTIME_T(30));
+  }
+  calls_reset();
+  for (int i = 0; i < 5; i++)
     blob_buf_free(&q[i].args);
 }
 
@@ -159,12 +175,14 @@ static bool json_is(const struct blob_buf *b, const char *want) {
 }
 
 /* A lookup query "names" (hints get) and two usteer queries sharing one
- * call ("sta" with three values, "lm" with a query Path), as config and
- * init leave them. */
+ * call ("sta" with three values, "lm" with a query Path), one interval: one
+ * read, as config and init leave them. Path indexes: names 0, sta 1-3,
+ * lm 4. */
 typedef struct {
   ubus_value_t sv[3], lv[1], nv[1];
   ubus_query_t sta, lm, names;
   ubus_query_t *list[3];
+  ubus_read_t *r;
 } fixture_t;
 
 static void fixture_init(fixture_t *f) {
@@ -203,15 +221,13 @@ static void fixture_init(fixture_t *f) {
     f->list[i] = qs[i];
     EXPECT(calls_add(qs[i]) == 0);
   }
-  for (size_t i = 0; i < calls_num; i++)
-    EXPECT(call_request_build(calls[i]) == 0);
+  EXPECT(reads_num == 1);
+  f->r = reads[0];
+  EXPECT(read_request_build(f->r) == 0);
 }
 
 static void fixture_free(fixture_t *f) {
-  for (size_t i = 0; i < calls_num; i++)
-    call_free(calls[i]);
-  sfree(calls);
-  calls_num = 0;
+  calls_reset();
   for (int i = 0; i < 3; i++) {
     ubus_query_t *q = f->list[i];
     for (size_t j = 0; j < q->values_num; j++)
@@ -226,18 +242,18 @@ static void fixture_free(fixture_t *f) {
   queries_num = 0;
 }
 
-/* The read requests rpcd gets: every path with its naming parts, every
- * lookup, the wait. */
+/* The read request rpcd gets: every call with its paths and their naming
+ * parts, every lookup, the wait. */
 static void request_flow(void) {
   fixture_t f;
   fixture_init(&f);
+  ubus_read_t *r = f.r;
   EXPECT(calls_num == 2);
-  EXPECT(json_is(&calls[0]->msg,
-                 "{\"object\":\"hints\",\"method\":\"get\",\"args\":{},"
-                 "\"paths\":[{\"path\":\"*.name\",\"lookup\":\"names.name\"}],"
-                 "\"lookups\":[\"names.name\"],\"wait\":2000}"));
   EXPECT(json_is(
-      &calls[1]->msg,
+      &r->msg,
+      "{\"calls\":["
+      "{\"object\":\"hints\",\"method\":\"get\",\"args\":{},"
+      "\"paths\":[{\"path\":\"*.name\",\"lookup\":\"names.name\"}]},"
       "{\"object\":\"usteer\",\"method\":\"get\",\"args\":{},\"paths\":["
       "{\"path\":\"*.*{names.name}.signal\",\"base\":\"sta\",\"type\":"
       "\"signal_power\"},"
@@ -245,10 +261,22 @@ static void request_flow(void) {
       "\"btm\"},"
       "{\"path\":\"a.b\",\"base\":\"radio\",\"type\":\"gauge\"},"
       "{\"root\":\"*.*{names.name}\",\"path\":\"measurements[*].rssi\","
-      "\"base\":\"lm\",\"type\":\"signal_power\"}],"
+      "\"base\":\"lm\",\"type\":\"signal_power\"}]}],"
       "\"lookups\":[\"names.name\"],\"wait\":2000}"));
-  const ubus_slot_t *slots = calls[1]->slots;
-  EXPECT(calls[1]->slots_num == 4 && slots[3].query == &f.lm);
+  const ubus_slot_t *slots = r->slots;
+  EXPECT(r->slots_num == 5 && slots[0].query == &f.names &&
+         slots[4].query == &f.lm && slots[4].value == &f.lv[0]);
+  EXPECT(r->sent_num == 2 && r->sent[0] == calls[0]);
+
+  /* A call whose queries are all dropped is not sent. */
+  f.names.invalid = true;
+  EXPECT(read_request_build(r) == 0);
+  slots = r->slots;
+  EXPECT(r->sent_num == 1 && r->sent[0] == calls[1] && r->slots_num == 4 &&
+         slots[0].value == &f.sv[0]);
+  f.sta.invalid = f.lm.invalid = true;
+  EXPECT(read_request_build(r) == 0);
+  EXPECT(r->sent_num == 0 && r->slots_num == 0);
   fixture_free(&f);
 }
 
@@ -265,10 +293,10 @@ static bool dispatched(const char *plugin_instance, const char *type_instance,
   return false;
 }
 
-/* Feeds a read reply (JSON) to call c as libubus would. */
-static void read_json(ubus_call_t *c, const char *json) {
+/* Feeds a read reply (JSON) to read r as libubus would. */
+static void read_json(ubus_read_t *r, const char *json) {
   struct blob_buf b = {0};
-  struct ubus_request req = {.priv = c};
+  struct ubus_request req = {.priv = r};
 
   blob_buf_init(&b, 0);
   EXPECT(json == NULL || blobmsg_add_json_from_string(&b, json));
@@ -279,53 +307,86 @@ static void read_json(ubus_call_t *c, const char *json) {
 static void read_flow(void) {
   fixture_t f;
   fixture_init(&f);
-  ubus_call_t *c = calls[1]; /* sta and lm: slots sv0 sv1 sv2 lv0 */
+  ubus_read_t *r = f.r;
 
   stub_reset();
-  read_json(c, "{\"values\":["
-               "[0,\"sta-hostapd.phy1-ap0-phone-1.lan\",\"signal\",-61],"
-               "[1,\"sta-hostapd.phy1-ap0-aa_bb\",\"btm\",1],"
-               "[2,\"radio\",\"b\",7],"
-               "[3,\"lm-hostapd.phy1-ap0-phone-1.lan-0\",\"rssi\",-55]]}");
+  read_json(r, "{\"values\":["
+               "[1,\"sta-hostapd.phy1-ap0-phone-1.lan\",\"signal\",-61],"
+               "[2,\"sta-hostapd.phy1-ap0-aa_bb\",\"btm\",1],"
+               "[3,\"radio\",\"b\",7],"
+               "[4,\"lm-hostapd.phy1-ap0-phone-1.lan-0\",\"rssi\",-55]]}");
   EXPECT(stub_dispatches_num == 4);
   EXPECT(dispatched("sta-hostapd.phy1-ap0-phone-1.lan", "signal", -61));
   EXPECT(dispatched("sta-hostapd.phy1-ap0-aa_bb", "btm", 1));
   EXPECT(dispatched("radio", "b", 7));
   EXPECT(dispatched("lm-hostapd.phy1-ap0-phone-1.lan-0", "rssi", -55));
   EXPECT(strcmp(stub_dispatches[0].plugin, "ubus") == 0 &&
-         strcmp(stub_dispatches[0].type, "signal_power") == 0);
+         strcmp(stub_dispatches[0].type, "signal_power") == 0 &&
+         stub_dispatches[0].interval == TIME_T_TO_CDTIME_T(2));
 
   /* Names longer than collectd's are cut, not refused. */
   char longer[301];
   memset(longer, 'k', 300);
   longer[300] = '\0';
-  char *json = ssnprintf_alloc("{\"values\":[[2,\"%s\",\"t\",1]]}", longer);
+  char *json = ssnprintf_alloc("{\"values\":[[3,\"%s\",\"t\",1]]}", longer);
   stub_reset();
-  read_json(c, json);
+  read_json(r, json);
   sfree(json);
   EXPECT(stub_dispatches_num == 1 &&
          strlen(stub_dispatches[0].plugin_instance) == DATA_MAX_NAME_LEN - 1);
 
   /* Malformed entries are skipped, the rest still dispatched. */
   stub_reset();
-  read_json(c, "{\"values\":[[9,\"x\",\"\",1],[-1,\"x\",\"\",1],"
-               "[0,5,\"\",1],[0,\"k\",\"\"],[0,\"k\",\"\",\"text\"],"
-               "[\"0\",\"k\",\"\",1],7,[0,\"k\",\"\",1,2],[0,\"k\",3,1],"
-               "[1,\"ok\",\"btm\",3]],\"other\":[[0,\"x\",\"\",1]]}");
+  read_json(r, "{\"values\":[[9,\"x\",\"\",1],[-1,\"x\",\"\",1],"
+               "[1,5,\"\",1],[1,\"k\",\"\"],[1,\"k\",\"\",\"text\"],"
+               "[\"1\",\"k\",\"\",1],7,[1,\"k\",\"\",1,2],[1,\"k\",3,1],"
+               "[2,\"ok\",\"btm\",3]],\"other\":[[1,\"x\",\"\",1]]}");
   EXPECT(stub_dispatches_num == 1 && dispatched("ok", "btm", 3));
   stub_reset();
-  read_json(c, NULL);
-  read_json(c, "{}");
-  read_json(c, "{\"values\":{\"0\":1}}");
+  read_json(r, NULL);
+  read_json(r, "{}");
+  read_json(r, "{\"values\":{\"1\":1}}");
   EXPECT(stub_dispatches_num == 0);
 
-  /* A reply rpcd kept from a slow call is dispatched and marked late. */
+  /* Each call's [ status, late ], in request order; malformed or extra
+   * entries are skipped. */
+  ubus_call_t *hints = r->sent[0], *usteer = r->sent[1];
+  hints->status = usteer->status = UBUS_STATUS_NO_DATA;
+  read_json(r, "{\"calls\":[[0,false],[7,true],[0,false]]}");
+  EXPECT(hints->status == 0 && !hints->late);
+  EXPECT(usteer->status == UBUS_STATUS_TIMEOUT && usteer->late);
+  hints->status = usteer->status = UBUS_STATUS_NO_DATA;
+  read_json(r, "{\"calls\":[[0,\"no\"],[-3,false]]}");
+  EXPECT(hints->status == UBUS_STATUS_NO_DATA &&
+         usteer->status == UBUS_STATUS_UNKNOWN_ERROR);
+  read_json(r, "{\"calls\":[[\"0\",false],[0]]}");
+  EXPECT(hints->status == UBUS_STATUS_NO_DATA &&
+         usteer->status == UBUS_STATUS_UNKNOWN_ERROR);
+  fixture_free(&f);
+}
+
+/* Logs per call: failure once, recovery, nothing for a late reply. */
+static void call_logs(void) {
+  fixture_t f;
+  fixture_init(&f);
+  ubus_call_t *c = calls[1];
+
+  stub_reset();
+  call_log(c, UBUS_STATUS_TIMEOUT);
+  call_log(c, UBUS_STATUS_TIMEOUT);
+  EXPECT(stub_logged(LOG_WARNING, "queries \"sta\", \"lm\": still waiting for "
+                                  "the reply of usteer get") == 1);
+  c->late = true;
+  call_log(c, 0);
+  EXPECT(stub_log_counts[LOG_INFO] == 0);
   c->late = false;
-  read_json(c, "{\"values\":[[1,\"late\",\"btm\",4]],\"late\":true}");
-  EXPECT(c->late && dispatched("late", "btm", 4));
-  c->late = false;
-  read_json(c, "{\"late\":\"yes\"}");
-  EXPECT(!c->late);
+  call_log(c, 0);
+  EXPECT(stub_logged(LOG_INFO, "queries \"sta\", \"lm\" recovered") == 1);
+  call_log(c, CALL_NO_RPCD);
+  EXPECT(stub_logged(LOG_WARNING, "rpcd object collectd.ubus not found") == 1);
+  call_log(c, 0);
+  call_log(c, UBUS_STATUS_NOT_FOUND);
+  EXPECT(stub_logged(LOG_WARNING, "calling usteer get failed: Not found") == 1);
   fixture_free(&f);
 }
 
@@ -334,20 +395,21 @@ static void read_flow(void) {
 static void read_errors(void) {
   fixture_t f;
   fixture_init(&f);
-  ubus_call_t *c = calls[1];
+  ubus_read_t *r = f.r;
 
   stub_reset();
-  read_json(c, "{\"values\":[[3,\"lm-x\",\"rssi\",-50]],\"errors\":["
-               "[2,\"invalid Path \\\"a..b\\\": empty key at offset 2\"],"
-               "[0,\"again, same query\"],[9,\"no such path\"],"
-               "[\"1\",\"x\"],[1,5],[1]]}");
-  EXPECT(f.sta.invalid && !f.lm.invalid && c->dropped);
+  read_json(r, "{\"values\":[[4,\"lm-x\",\"rssi\",-50]],\"errors\":["
+               "[3,\"invalid Path \\\"a..b\\\": empty key at offset 2\"],"
+               "[1,\"again, same query\"],[9,\"no such path\"],"
+               "[\"2\",\"x\"],[2,5],[2]]}");
+  EXPECT(f.sta.invalid && !f.lm.invalid && !f.names.invalid && r->dropped);
   EXPECT(stub_log_counts[LOG_ERR] == 2);
+  EXPECT(stub_logged(LOG_ERR, "query \"sta\": invalid Path \"a..b\"") == 1);
   EXPECT(dispatched("lm-x", "rssi", -50));
-  EXPECT(call_request_build(c) == 0);
-  const ubus_slot_t *slots = c->slots;
-  EXPECT(c->slots_num == 1 && slots[0].value == &f.lv[0]);
-  EXPECT(strcmp(c->label, "query \"lm\"") == 0);
+  EXPECT(read_request_build(r) == 0);
+  const ubus_slot_t *slots = r->slots;
+  EXPECT(r->slots_num == 2 && slots[1].value == &f.lv[0]);
+  EXPECT(strcmp(calls[1]->label, "query \"lm\"") == 0);
 
   stub_reset();
   queries_left_check();
@@ -364,13 +426,13 @@ static void bad_replies(void) {
   fixture_t f;
   fixture_init(&f);
   struct blob_buf b = {0};
-  struct ubus_request req = {.priv = calls[1]};
+  struct ubus_request req = {.priv = f.r};
 
   /* Strings without their NUL, in a value and in an error. */
   blob_buf_init(&b, 0);
   void *a = blobmsg_open_array(&b, "values");
   void *t = blobmsg_open_array(&b, NULL);
-  blobmsg_add_u32(&b, NULL, 0);
+  blobmsg_add_u32(&b, NULL, 1);
   blobmsg_add_field(&b, BLOBMSG_TYPE_STRING, NULL, "abcd", 4);
   blobmsg_add_string(&b, NULL, "");
   blobmsg_add_u32(&b, NULL, 5);
@@ -378,7 +440,7 @@ static void bad_replies(void) {
   blobmsg_close_array(&b, a);
   a = blobmsg_open_array(&b, "errors");
   t = blobmsg_open_array(&b, NULL);
-  blobmsg_add_u32(&b, NULL, 0);
+  blobmsg_add_u32(&b, NULL, 1);
   blobmsg_add_field(&b, BLOBMSG_TYPE_STRING, NULL, "oops", 4);
   blobmsg_close_array(&b, t);
   blobmsg_close_array(&b, a);
@@ -387,11 +449,9 @@ static void bad_replies(void) {
   EXPECT(stub_dispatches_num == 0 && !f.sta.invalid);
 
   /* A value for a lookup path is never dispatched. */
-  struct ubus_request names = {.priv = calls[0]};
-  read_reply(&names, 0, NULL);
   blob_buf_init(&b, 0);
   EXPECT(blobmsg_add_json_from_string(&b, "{\"values\":[[0,\"x\",\"\",1]]}"));
-  read_reply(&names, 0, b.head);
+  read_reply(&req, 0, b.head);
   EXPECT(stub_dispatches_num == 0);
   blob_buf_free(&b);
   fixture_free(&f);
@@ -438,14 +498,15 @@ static void fuzz_read_replies(void) {
   long dispatched_total = 0;
 
   fixture_init(&f);
-  ubus_call_t *c = calls[1];
 
   for (int round = 0; round < 5000; round++) {
     struct blob_buf b = {0};
-    struct ubus_request req = {.priv = c};
+    struct ubus_request req = {.priv = f.r};
+    static const char *names[] = {"values", "values", "values",
+                                  "values", "errors", "calls"};
 
     blob_buf_init(&b, 0);
-    const char *name = fuzz_next() % 6 ? "values" : "errors";
+    const char *name = names[fuzz_next() % 6];
     void *list = fuzz_next() % 8 ? blobmsg_open_array(&b, name)
                                  : blobmsg_open_table(&b, name);
     for (uint32_t n = fuzz_next() % 6; n > 0; n--) {
@@ -464,7 +525,7 @@ static void fuzz_read_replies(void) {
     dispatched_total += stub_dispatches_num;
     blob_buf_free(&b);
     /* Keep every query: an error entry may have dropped one. */
-    f.sta.invalid = f.lm.invalid = false;
+    f.names.invalid = f.sta.invalid = f.lm.invalid = false;
   }
   printf("fuzz: %ld dispatched from random read replies\n", dispatched_total);
   EXPECT(dispatched_total > 0);
@@ -638,7 +699,8 @@ static void init_flow(void) {
          strcmp(stub_reads[1].name, "ubus-c") == 0);
   EXPECT(stub_reads[0].interval == TIME_T_TO_CDTIME_T(10) &&
          stub_reads[1].interval == TIME_T_TO_CDTIME_T(20));
-  EXPECT(stub_logged(LOG_INFO, "started: 3 queries in 2 calls") == 1);
+  EXPECT(stub_logged(LOG_INFO, "started: 3 queries in 2 calls, read through "
+                               "rpcd's collectd.ubus in 2 requests") == 1);
   EXPECT(stub_logged(LOG_INFO, "queries \"a\", \"b\" share one call of o m") ==
          1);
   EXPECT(stub_logged(LOG_WARNING, "cannot connect to ubus at build/no-such") ==
@@ -794,7 +856,7 @@ static void read_live(void) {
 
   mkdir(LIVE_DIR, 0755);
   unlink(LIVE_DIR "/rpcd.out");
-  live_reply("{\"values\":[[0,\"q\",\"x\",5]]}");
+  live_reply("{\"values\":[[0,\"q\",\"x\",5]],\"calls\":[[0,false]]}");
   unlink(LIVE_DIR "/ubus.sock");
   plugin_reset();
   EXPECT(configure("Socket \"" LIVE_DIR "/ubus.sock\"\nTimeout 500\n"
@@ -816,9 +878,9 @@ static void read_live(void) {
   EXPECT(stub_dispatches_num == 1 && dispatched("q", "x", 5));
   EXPECT(stub_logged(LOG_INFO, "query \"q\" recovered") == 1);
   EXPECT(file_is(LIVE_DIR "/reply.json.req",
-                 "{\"object\":\"o\",\"method\":\"m\",\"args\":{\"n\":1},"
-                 "\"paths\":[{\"path\":\"x\",\"base\":\"q\",\"type\":"
-                 "\"gauge\"}],\"lookups\":[],\"wait\":500}"));
+                 "{\"calls\":[{\"object\":\"o\",\"method\":\"m\","
+                 "\"args\":{\"n\":1},\"paths\":[{\"path\":\"x\",\"base\":"
+                 "\"q\",\"type\":\"gauge\"}]}],\"lookups\":[],\"wait\":500}"));
 
   /* rpcd's object missing: one warning, however many reads; back:
    * recovered. */
@@ -838,18 +900,23 @@ static void read_live(void) {
   EXPECT(live_read(&l) == 1 && stub_dispatches_num == 1);
   EXPECT(stub_log_counts[LOG_WARNING] == 0);
 
-  /* No answer within Timeout: one warning; a late reply rpcd kept is
+  /* rpcd itself not answering within Timeout: one warning. The call still
+   * running (rpcd says so): no second warning; a late reply rpcd kept is
    * dispatched without "recovered"; the next answer in time recovers. */
-  live_reply("{\"values\":[[0,\"q\",\"x\",6]],\"_delay_ms\":800}");
+  live_reply("{\"values\":[[0,\"q\",\"x\",6]],\"calls\":[[0,false]],"
+             "\"_delay_ms\":800}");
   stub_reset();
   EXPECT(live_read(&l) == 1 && stub_dispatches_num == 0);
   EXPECT(stub_logged(LOG_WARNING, "still waiting for the reply of o m") == 1);
-  usleep(400000); /* let the fake answer the timed-out call */
-  live_reply("{\"values\":[[0,\"q\",\"x\",7]],\"late\":true}");
+  usleep(400000); /* let the fake answer the timed-out read */
+  live_reply("{\"values\":[],\"calls\":[[7,false]]}");
+  stub_reset();
+  EXPECT(live_read(&l) == 1 && stub_log_counts[LOG_WARNING] == 0);
+  live_reply("{\"values\":[[0,\"q\",\"x\",7]],\"calls\":[[0,true]]}");
   stub_reset();
   EXPECT(live_read(&l) == 1 && dispatched("q", "x", 7));
   EXPECT(stub_log_counts[LOG_INFO] == 0 && stub_log_counts[LOG_WARNING] == 0);
-  live_reply("{\"values\":[[0,\"q\",\"x\",8]]}");
+  live_reply("{\"values\":[[0,\"q\",\"x\",8]],\"calls\":[[0,false]]}");
   stub_reset();
   EXPECT(live_read(&l) == 1 && dispatched("q", "x", 8));
   EXPECT(stub_logged(LOG_INFO, "recovered") == 1);
@@ -867,10 +934,25 @@ static void read_live(void) {
   EXPECT(live_read(&l) == 1 && dispatched("q", "x", 8));
   EXPECT(stub_logged(LOG_INFO, "recovered") == 1);
 
+  /* A reply without the call's status (another rpcd script): a warning. */
+  live_reply("{\"values\":[]}");
+  stub_reset();
+  EXPECT(live_read(&l) == 1);
+  EXPECT(stub_logged(LOG_WARNING, "calling o m failed: No response") == 1);
+  /* rpcd refusing the request: the read's status for its calls. */
+  live_reply("{\"values\":[],\"calls\":[[0,false]]}");
+  live_read(&l);
+  live_reply("{\"_status\":2}");
+  stub_reset();
+  EXPECT(live_read(&l) == 1);
+  EXPECT(stub_logged(LOG_WARNING, "calling o m failed: Invalid argument") == 1);
+  live_reply("{\"values\":[],\"calls\":[[0,false]]}");
+  live_read(&l);
+
   /* A failed call with a path error: the error is logged, the query
    * dropped, nothing called any more. */
   live_reply("{\"errors\":[[0,\"invalid Path \\\"x\\\": oops\"]],"
-             "\"_status\":2}");
+             "\"calls\":[[2,false]]}");
   stub_reset();
   EXPECT(live_read(&l) == 1);
   EXPECT(stub_logged(LOG_ERR, "query \"q\": invalid Path \"x\": oops") == 1);
@@ -880,7 +962,8 @@ static void read_live(void) {
   EXPECT(live_read(&l) == 0);
 
   plugin_reset();
-  EXPECT(ubus_ctx == NULL && queries_num == 0 && calls_num == 0);
+  EXPECT(ubus_ctx == NULL && queries_num == 0 && calls_num == 0 &&
+         reads_num == 0);
   stop(&l.rpcd);
   stop(&l.ubusd);
 }
@@ -893,6 +976,7 @@ int main(void) {
   calls_grouping();
   request_flow();
   read_flow();
+  call_logs();
   read_errors();
   bad_replies();
   fuzz_read_replies();

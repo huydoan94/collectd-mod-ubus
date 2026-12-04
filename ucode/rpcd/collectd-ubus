@@ -2,25 +2,28 @@
 //
 // rpcd ucode plugin of collectd-mod-ubus: publishes ubus object
 // "collectd.ubus", which the collectd plugin calls instead of calling the
-// objects it collects from.
-//   read { object, method, args, paths, lookups, wait }
+// objects it collects from: one read per interval for all its calls.
+//   read { calls: [ { object, method, args, paths } ], lookups, wait }
 //     -> { values: [ [ index, plugin_instance, type_instance, n ] ],
-//          errors: [ [ index, message ] ], late }
-// paths and the naming parts: see prepare() in collectd.ubus; lookups:
-// every configured lookup, for the marks. A path with a mistake gets an
-// error (at every read, also when the call fails) and no values; the
-// others still do.
-// read calls the object without blocking rpcd (ubus.defer), at most one call
-// per object, method and args at a time: a read that finds a call running
-// waits for that one. It answers when the call completes, if the caller
-// still waits (wait: its timeout in ms); a reply that comes later is kept
-// and returned at once by the next read. A reply to a call an earlier read
-// started is marked late: true. The paths are applied in order;
-// lookup tables are kept between reads. Only local root (collectd) may call
-// it; no rpcd ACL grants it to web sessions.
+//          errors: [ [ index, message ] ], calls: [ [ status, late ] ] }
+// index: a path's place in the request, counted across its calls. paths
+// and the naming parts: see prepare() in collectd.ubus; lookups: every
+// configured lookup, for the marks. A path with a mistake gets an error
+// (at every read, also when its call fails) and no values; the others
+// still do. calls: per call, its ubus status (UBUS_STATUS_TIMEOUT: still
+// running) and whether the reply came from a call an earlier read started.
+// read calls the objects without blocking rpcd (ubus.defer), at most one
+// call per object, method and args at a time: a read that finds a call
+// running waits for that one. It answers when all its calls are done, or
+// a little before the caller stops waiting (wait, in ms) with those that
+// are; a reply no read is waiting for is kept and returned by the next
+// read. Lookup paths of all calls are applied before values, so a read's
+// names are fresh; lookup tables are kept between reads. Only local root
+// (collectd) may call it; no rpcd ACL grants it to web sessions.
 'use strict';
 
 import { connect, error } from 'ubus';
+import { timer } from 'uloop';
 import { prepare, apply, caller_allowed } from 'collectd.ubus';
 
 // rpcd's own socket is not passed to scripts; UBUS_SOCKET (tests) or the
@@ -51,109 +54,138 @@ function prepared(entry, known, lookups) {
 	return p;
 }
 
-// One entry per call (object, method, args): the call running (its
-// request waiting for it, if any) and a reply that came too late for it.
+// One state per call (object, method, args): whether it runs, the reads
+// waiting for it ([ read, call index, started by that read ]), and a reply
+// that came when none was.
 let calls = {};
 
-function now_ms() {
-	let c = clock(true);
-	return c[0] * 1000 + c[1] / 1000000;
-}
-
-// The reply to a read from a completed call; late: the call was started by
-// an earlier read.
-function result(done, w, late) {
-	let r = { values: apply(done.reply ?? {}, w.list, tables) };
-	if (length(w.errors))
-		r.errors = w.errors;
-	if (late)
-		r.late = true;
-	return r;
-}
-
-// Answers a read that failed with code: its path errors still go along.
-function fail(request, code, errors) {
-	request.reply(length(errors) ? { errors } : null, code);
-}
-
-// Answers a waiting read with a completed call: its status, or the values.
-function answer(w, done, late) {
-	if (done.code != 0)
-		return fail(w.request, done.code, w.errors);
-	w.request.reply(result(done, w, late), 0);
+// Answers read r with the calls done so far; the others are left running
+// and reported as UBUS_STATUS_TIMEOUT. Returns the reply if r was not
+// deferred.
+function finish(r) {
+	if (r.finished)
+		return;
+	r.finished = true;
+	r.timer?.cancel();
+	let status = [], values = [];
+	for (let i, e in r.entries) {
+		let done = r.done[i];
+		if (done == null) {
+			e.state.waiters = filter(e.state.waiters, (w) => w[0] != r);
+			push(status, [ UBUS_STATUS_TIMEOUT, false ]);
+		} else
+			push(status, [ done.code, done.late ]);
+	}
+	for (let pass in [ 'lookups', 'values' ]) {
+		for (let i, e in r.entries) {
+			if (r.done[i]?.code !== 0)
+				continue;
+			for (let v in apply(r.done[i].reply ?? {}, e[pass], tables)) {
+				v[0] += e.offset;
+				push(values, v);
+			}
+		}
+	}
+	let reply = { values, calls: status };
+	if (length(r.errors))
+		reply.errors = r.errors;
+	if (!r.deferred)
+		return reply;
+	r.request.reply(reply, 0);
 }
 
 function completed(state, code, reply) {
-	let w = state.waiter, done = { code, reply };
+	let waiters = state.waiters;
 
 	state.running = false;
-	state.waiter = null;
-	if (w != null && now_ms() <= w.until)
-		return answer(w, done, !w.started);
-	state.late = done;
-	// The caller gave up: finish its request so rpcd frees it.
-	if (w != null)
-		w.request.reply(null, UBUS_STATUS_TIMEOUT);
+	state.waiters = [];
+	if (!length(waiters)) {
+		state.late = { code, reply };
+		return;
+	}
+	for (let w in waiters) {
+		let r = w[0];
+		r.done[w[1]] = { code, reply, late: !w[2] };
+		if (--r.pending == 0 && !r.starting)
+			finish(r);
+	}
 }
 
-function start(state, a) {
+// Starts call c (one of a read's calls); returns 0 or its UBUS_STATUS_*.
+function start(state, c) {
 	let done = (code, reply) => completed(state, code, reply);
-	let deferred = connection()?.defer(a.object, a.method, a.args ?? {}, done);
+	state.running = true;
+	let deferred = connection()?.defer(c.object, c.method, c.args ?? {}, done);
 	// A connection lost (ubusd restarted): connect again once.
 	if (deferred == null && ubus != null && error(true) != UBUS_STATUS_NOT_FOUND) {
 		ubus = null;
-		deferred = connection()?.defer(a.object, a.method, a.args ?? {}, done);
+		deferred = connection()?.defer(c.object, c.method, c.args ?? {}, done);
 	}
 	// defer() fails at once when the object does not exist.
-	if (deferred == null)
-		return error(true) || UBUS_STATUS_NOT_FOUND;
-	state.running = true;
-	return 0;
+	if (deferred != null)
+		return 0;
+	state.running = false;
+	return error(true) || UBUS_STATUS_NOT_FOUND;
 }
+
+let valid = (c) => type(c) == 'object' && type(c.object) == 'string' &&
+	type(c.method) == 'string' && type(c.paths) == 'array';
 
 return {
 	'collectd.ubus': {
 		read: {
-			args: { object: 'object', method: 'method', args: {}, paths: [], lookups: [], wait: 0 },
+			args: { calls: [], lookups: [], wait: 0 },
 			call: function(request) {
-				let a = request.args, list = [], errors = [], known = {};
+				let a = request.args, known = {}, index = 0;
 				if (!caller_allowed(request))
 					exit(UBUS_STATUS_PERMISSION_DENIED);
-				if (type(a.object) != 'string' || type(a.method) != 'string' ||
-				    type(a.paths) != 'array')
+				if (type(a.calls) != 'array' || !length(a.calls) ||
+				    length(filter(a.calls, (c) => !valid(c))))
 					exit(UBUS_STATUS_INVALID_ARGUMENT);
 				for (let l in a.lookups ?? [])
 					known[l] = true;
-				for (let i, entry in a.paths) {
-					let p = prepared(entry, known, a.lookups);
-					if (p.error)
-						push(errors, [ i, p.error ]);
-					push(list, p.error ? null : p);
-				}
 
-				let key = sprintf('%J', [ a.object, a.method, a.args ?? {} ]);
-				let state = calls[key] ??= { running: false, waiter: null, late: null };
-				if (state.late != null) {
-					let done = state.late;
-					state.late = null;
-					if (done.code != 0)
-						return fail(request, done.code, errors);
-					return result(done, { list, errors }, true);
+				// starting: defer() looks the object up and meanwhile runs
+				// replies that arrive, so a call can complete before the
+				// next one is started; the read is answered after.
+				let r = { request, entries: [], done: [], errors: [], pending: 0, starting: true };
+				for (let i, c in a.calls) {
+					let e = { offset: index, lookups: [], values: [] };
+					for (let entry in c.paths) {
+						let p = prepared(entry, known, a.lookups);
+						if (p.error)
+							push(r.errors, [ index, p.error ]);
+						let ok = p.error ? null : p;
+						push(e.lookups, ok?.lookup != null ? ok : null);
+						push(e.values, ok?.lookup == null ? ok : null);
+						index++;
+					}
+					let key = sprintf('%J', [ c.object, c.method, c.args ?? {} ]);
+					let state = e.state = calls[key] ??= { running: false, waiters: [], late: null };
+					push(r.entries, e);
+					if (state.late != null) {
+						r.done[i] = { ...state.late, late: true };
+						state.late = null;
+						continue;
+					}
+					let started = !state.running;
+					push(state.waiters, [ r, i, started ]);
+					r.pending++;
+					let code = started ? start(state, c) : 0;
+					if (code != 0) {
+						pop(state.waiters);
+						r.pending--;
+						r.done[i] = { code, late: false };
+					}
 				}
-				let started = !state.running;
-				if (started) {
-					let code = start(state, a);
-					if (code != 0)
-						return fail(request, code, errors);
-				}
-				// A waiter left over: its caller has given up (reads of one
-				// call come one after the other).
-				if (state.waiter != null)
-					state.waiter.request.reply(null, UBUS_STATUS_TIMEOUT);
+				r.starting = false;
+				if (r.pending == 0)
+					return finish(r);
 				let wait = type(a.wait) == 'int' && a.wait > 0 ? a.wait : 2000;
 				// Answer a little before the caller's timeout, so a reply is
 				// never sent just after the caller stopped waiting.
-				state.waiter = { request, list, errors, started, until: now_ms() + wait - min(100, wait / 4) };
+				r.timer = timer(wait - min(100, wait / 4), () => finish(r));
+				r.deferred = true;
 				return request.defer();
 			}
 		}

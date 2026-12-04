@@ -53,11 +53,12 @@ To copy into the pull request (adapt the tested list to your own runs):
 > - `files/usr/share/rpcd/ucode/collectd-ubus` and
 >   `files/usr/share/ucode/collectd/ubus.uc`: an rpcd ucode script
 >   publishing `collectd.ubus`, which calls the objects (deferred, so rpcd
->   never waits), applies the paths and lookups, and returns numbers; the
->   C side keeps config, call scheduling and dispatch. Only local root
+>   never waits), applies the paths and lookups, and returns numbers, one
+>   request per interval for all its calls; the C side keeps config,
+>   scheduling and dispatch. Only local root
 >   (collectd) may call it.
 > - `Makefile`: new collectd-mod-ubus (libubus, libubox, libblobmsg-json,
->   rpcd, rpcd-mod-ucode, ucode-mod-ubus); an install hook in BuildPlugin
+>   rpcd, rpcd-mod-ucode, ucode-mod-ubus, ucode-mod-uloop); an install hook in BuildPlugin
 >   for the two ucode files; postinst restarts rpcd.
 > - `collectd.init`: `ubus_query` UCI sections become `<Query>` blocks;
 >   `collectd.uci`: commented examples.
