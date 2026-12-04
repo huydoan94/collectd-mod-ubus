@@ -1,10 +1,13 @@
 # Host checks for collectd-mod-ubus. Target builds use tools/ scripts.
-.PHONY: check docs style
+.PHONY: check docs init style
 
-check: docs style
+check: docs init style
 
 docs:
 	@sh tests/test_docs.sh
+
+init:
+	@sh tests/test_init.sh
 
 style:
 	@sh tools/style-check.sh $(wildcard src/*.c src/*.h src/utils/*/*.c \

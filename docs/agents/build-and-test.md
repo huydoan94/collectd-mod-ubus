@@ -1,7 +1,7 @@
 # Build and test
 
-- `make check`: docs-size test, style check, C unit tests (`make unit`:
-  each plugin function, configs through collectd's own parser, and the
+- `make check`: docs-size test, UCI helper test (`tests/test_init.sh`),
+  style check, C unit tests (`make unit`: each plugin function, configs through collectd's own parser, and the
   read flow against a host ubusd started under `unshare -r` and
   `build/fake_object`), ucode tests (`make ucode-test`: `tests/ucode/` with
   the host ucode; `test_rpcd.uc` runs the rpcd script with

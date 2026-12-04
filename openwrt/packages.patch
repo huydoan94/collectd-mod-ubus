@@ -1,5 +1,5 @@
 diff --git a/utils/collectd/Makefile b/utils/collectd/Makefile
-index daae23a..abcd04c 100644
+index daae23a..376fcbd 100644
 --- a/utils/collectd/Makefile
 +++ b/utils/collectd/Makefile
 @@ -203,6 +203,7 @@ COLLECTD_PLUGINS_SELECTED:= \
@@ -42,16 +42,24 @@ index daae23a..abcd04c 100644
  $(eval $(call BuildPlugin,uptime,uptime status input,uptime,))
  $(eval $(call BuildPlugin,users,user logged in status input,users,))
 diff --git a/utils/collectd/files/collectd.init b/utils/collectd/files/collectd.init
-index 1de251c..0bb6b88 100644
+index 1de251c..ba1748c 100644
 --- a/utils/collectd/files/collectd.init
 +++ b/utils/collectd/files/collectd.init
-@@ -461,6 +461,111 @@ process_generic() {
+@@ -461,6 +461,127 @@ process_generic() {
  	}
  }
  
 +# Quotes a value for collectd.conf: escapes backslashes and double quotes.
 +ubus_quote() {
 +	printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
++}
++
++# Numbers are written unquoted: only digits with at most one ".".
++ubus_number() {
++	case "$1" in
++	"" | *[!0-9.]* | *.*.* | .) return 1 ;;
++	esac
++	return 0
 +}
 +
 +# One "list value '<path> <type> [<type_instance> [<plugin_instance>]]'";
@@ -123,7 +131,11 @@ index 1de251c..0bb6b88 100644
 +	printf "\\t\\tMethod %s\n" "$(ubus_quote "$method")" >> "$COLLECTD_CONF"
 +
 +	config_get interval "$cfg" interval
-+	[ -z "$interval" ] || printf "\\t\\tInterval %s\n" "$interval" >> "$COLLECTD_CONF"
++	if ubus_number "$interval"; then
++		printf "\\t\\tInterval %s\n" "$interval" >> "$COLLECTD_CONF"
++	elif [ -n "$interval" ]; then
++		$LOG notice "ubus_query $cfg: interval '$interval' is not a number; ignored"
++	fi
 +
 +	config_get args "$cfg" args
 +	[ -z "$args" ] || printf "\\t\\tArgs %s\n" "$(ubus_quote "$args")" >> "$COLLECTD_CONF"
@@ -147,7 +159,11 @@ index 1de251c..0bb6b88 100644
 +	[ -z "$Socket" ] || printf "\\tSocket %s\n" "$(ubus_quote "$Socket")" >> "$COLLECTD_CONF"
 +
 +	config_get Timeout "$cfg" Timeout
-+	[ -z "$Timeout" ] || printf "\\tTimeout %s\n" "$Timeout" >> "$COLLECTD_CONF"
++	if ubus_number "$Timeout"; then
++		printf "\\tTimeout %s\n" "$Timeout" >> "$COLLECTD_CONF"
++	elif [ -n "$Timeout" ]; then
++		$LOG notice "ubus: Timeout '$Timeout' is not a number; ignored"
++	fi
 +
 +	config_foreach process_ubus_query ubus_query
 +
@@ -157,7 +173,7 @@ index 1de251c..0bb6b88 100644
  process_plugins() {
  	local cfg="$1"
  
-@@ -505,6 +610,10 @@ process_plugins() {
+@@ -505,6 +626,10 @@ process_plugins() {
  			CONFIG_STRING=""
  			process_mqtt
  			;;
