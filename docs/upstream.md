@@ -59,8 +59,8 @@ To copy into the pull request (adapt the tested list to your own runs):
 >   it refuses methods that change the system (set, reboot, exec, ...).
 > - `Makefile`: new collectd-mod-ubus (libubus, libubox, libblobmsg-json,
 >   rpcd, rpcd-mod-ucode, ucode-mod-ubus, ucode-mod-uloop, ucode-mod-log); an
->   install hook in BuildPlugin for the two ucode files; postinst restarts
->   rpcd.
+>   install hook in BuildPlugin for the two ucode files; postinst reloads
+>   rpcd (sessions kept).
 > - `collectd.init`: `ubus_query` UCI sections become `<Query>` blocks;
 >   `collectd.uci`: commented examples.
 >
