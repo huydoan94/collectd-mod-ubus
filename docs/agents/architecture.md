@@ -62,6 +62,7 @@ per interval: `2026-12-04-one-read-per-interval-design.md`.
   collectd on the host.
 - `collectd/build-glue.patch`: autotools, conf and pod changes in collectd's
   tree. `openwrt/packages.patch`: `utils/collectd` Makefile (deps, install
-  hook for the two ucode files, postinst restarting rpcd), init handler
+  hook for the two ucode files, postinst reloading rpcd: SIGHUP, rpcd re-executes itself and keeps
+  its sessions), init handler
   (`process_ubus`), UCI examples, `ubus.json`; `tools/gen-patch.sh` adds
   the patch and copies the ucode files.

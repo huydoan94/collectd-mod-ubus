@@ -245,13 +245,7 @@ static int value_config(ubus_query_t *q, oconfig_item_t *ci) {
       status = cf_util_get_string(child, &v.type_instance);
     else if (strcasecmp("PluginInstance", child->key) == 0)
       status = cf_util_get_string(child, &v.plugin_instance);
-    else if (strcasecmp("Map", child->key) == 0) {
-      ERROR("ubus plugin: query \"%s\": unknown option \"Map\" in <Value>; "
-            "mark the \"*\" instead, for example Path "
-            "\"*.*{names.name}.signal\"",
-            q->name);
-      status = -1;
-    } else {
+    else {
       ERROR("ubus plugin: query \"%s\": unknown option \"%s\" in <Value>",
             q->name, child->key);
       status = -1;

@@ -840,13 +840,6 @@ $q
   </Query>" 'Value'
 	bad "$q
     <Value>
-      Path \"*.x\"
-      Type \"gauge\"
-      Map \"names.name\"
-    </Value>
-  </Query>" 'unknown option "Map" in <Value>; mark the'
-	bad "$q
-    <Value>
       Path \"*{nosuch.name}.x\"
       Type \"gauge\"
     </Value>

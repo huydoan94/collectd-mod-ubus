@@ -617,9 +617,6 @@ static void config_errors(void) {
       {"Object o\n Method m\n <Value>\n Path x\n Type gauge\n Colour red\n"
        " </Value>",
        "unknown option \"Colour\" in <Value>"},
-      {"Object o\n Method m\n <Value>\n Path x\n Type gauge\n Map \"n.n\"\n"
-       " </Value>",
-       "mark the \"*\" instead"},
       {"Object o\n Method m\n <Value n>\n Path \"*.n\"\n Type gauge\n"
        " </Value>",
        "is a lookup"},

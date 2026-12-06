@@ -42,8 +42,8 @@ from the official feed keep working alongside.
 The plugin works through rpcd, OpenWrt's ubus helper that LuCI also uses,
 so it needs rpcd's ucode support (`rpcd-mod-ucode`, `ucode-mod-ubus`,
 `ucode-mod-uloop`, `ucode-mod-log`);
-apk installs them from the official feed by itself. Installing restarts
-rpcd once, which signs out anyone logged in to LuCI.
+apk installs them from the official feed by itself. Installing reloads
+rpcd once so it loads the plugin's script; LuCI logins are kept.
 
 ## Quick start: ready-made examples
 
@@ -264,7 +264,7 @@ rather than every few seconds:
   the others run. Options and types are checked at start, paths at the
   first read.
 - **"rpcd object collectd.ubus not found":** rpcd has not loaded the
-  plugin's script yet. `service rpcd restart` fixes it; until then nothing
+  plugin's script yet. `service rpcd reload` fixes it; until then nothing
   is collected, and the plugin starts by itself once rpcd answers.
 - **rpcd restarts:** collecting continues; host names fall back to MAC
   addresses until the next names lookup.

@@ -1,5 +1,5 @@
 diff --git a/utils/collectd/Makefile b/utils/collectd/Makefile
-index daae23a..376fcbd 100644
+index daae23a..f3b4c50 100644
 --- a/utils/collectd/Makefile
 +++ b/utils/collectd/Makefile
 @@ -203,6 +203,7 @@ COLLECTD_PLUGINS_SELECTED:= \
@@ -18,7 +18,7 @@ index daae23a..376fcbd 100644
    endef
  
    $$(eval $$(call BuildPackage,collectd-mod-$(1)))
-@@ -521,6 +523,22 @@ $(eval $(call BuildPlugin,tcpconns,TCP connection tracking input,tcpconns,))
+@@ -521,6 +523,23 @@ $(eval $(call BuildPlugin,tcpconns,TCP connection tracking input,tcpconns,))
  $(eval $(call BuildPlugin,thermal,system temperatures input,thermal,))
  $(eval $(call BuildPlugin,threshold,Notifications and thresholds,threshold,))
  $(eval $(call BuildPlugin,ubi,Unsorted block images,ubi,@NAND_SUPPORT))
@@ -30,10 +30,11 @@ index daae23a..376fcbd 100644
 +	$(INSTALL_DATA) ./files/usr/share/ucode/collectd/ubus.uc $(1)/usr/share/ucode/collectd/
 +endef
 +
-+# rpcd loads ucode scripts when it starts.
++# rpcd loads ucode scripts when it starts; reload re-executes it and
++# keeps its sessions, so LuCI logins survive.
 +define Package/collectd-mod-ubus/postinst
 +#!/bin/sh
-+[ -n "$${IPKG_INSTROOT}" ] || /etc/init.d/rpcd restart
++[ -n "$${IPKG_INSTROOT}" ] || /etc/init.d/rpcd reload
 +exit 0
 +endef
 +
@@ -42,10 +43,10 @@ index daae23a..376fcbd 100644
  $(eval $(call BuildPlugin,uptime,uptime status input,uptime,))
  $(eval $(call BuildPlugin,users,user logged in status input,users,))
 diff --git a/utils/collectd/files/collectd.init b/utils/collectd/files/collectd.init
-index 1de251c..ba1748c 100644
+index 1de251c..9438304 100644
 --- a/utils/collectd/files/collectd.init
 +++ b/utils/collectd/files/collectd.init
-@@ -461,6 +461,127 @@ process_generic() {
+@@ -461,6 +461,122 @@ process_generic() {
  	}
  }
  
@@ -108,7 +109,7 @@ index 1de251c..ba1748c 100644
 +process_ubus_query() {
 +	local cfg="$1"
 +
-+	local enable name object method interval args path map
++	local enable name object method interval args path
 +
 +	config_get_bool enable "$cfg" enable 1
 +	[ "$enable" = "1" ] || return 0
@@ -118,11 +119,6 @@ index 1de251c..ba1748c 100644
 +	config_get method "$cfg" method
 +	[ -n "$object" ] && [ -n "$method" ] || {
 +		$LOG notice "ubus_query $cfg: object and method are required; ignored"
-+		return 0
-+	}
-+	config_get map "$cfg" map
-+	[ -z "$map" ] || {
-+		$LOG err "ubus_query $cfg: option map was removed; mark the \"*\" in the path instead, for example list value '*.*{$map}.signal signal_power'; query ignored"
 +		return 0
 +	}
 +
@@ -173,7 +169,7 @@ index 1de251c..ba1748c 100644
  process_plugins() {
  	local cfg="$1"
  
-@@ -505,6 +626,10 @@ process_plugins() {
+@@ -505,6 +621,10 @@ process_plugins() {
  			CONFIG_STRING=""
  			process_mqtt
  			;;
