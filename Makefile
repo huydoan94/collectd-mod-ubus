@@ -55,3 +55,16 @@ build/fake_object: tests/fake_object.c Makefile
 check: integration
 integration:
 	@sh tools/host-test.sh integration
+
+# Benchmark of the reply path, without sanitizers (not part of check).
+.PHONY: bench
+BENCH_WRAP := -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=strdup
+build/bench: tests/bench.c tests/stubs.c src/ubus.c $(PATH_SRC) Makefile
+	@echo "  CC      $@"; $(CC) -std=gnu11 -O2 -DSTUBS_REAL_CONFIG -DHAVE_CONFIG_H -Isrc \
+		-isystem $(CD)/src -isystem $(CD)/src/daemon -isystem $(HOST)/include \
+		-o $@ tests/bench.c tests/stubs.c $(PATH_SRC) \
+		$(CD)/src/utils/common/common.c $(CD)/src/daemon/utils_complain.c \
+		$(CD)/src/daemon/utils_time.c $(BENCH_WRAP) $(UNIT_LIBS)
+
+bench: build/bench
+	@./build/bench

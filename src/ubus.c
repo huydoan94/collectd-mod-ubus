@@ -40,11 +40,12 @@
 #include <poll.h>
 
 /* One entry of a lookup table: a key the lookup path's "*" matched and the
- * string found there. */
+ * string found there, both in the lookup value's strings buffer. */
 typedef struct {
-  char *key;
-  char *name;
-  size_t order; /* position in the reply, so equal keys keep it */
+  const char *key;
+  const char *name;
+  size_t key_off, name_off; /* in strings, while the table is filled */
+  size_t order;             /* position in the reply, so equal keys keep it */
 } ubus_name_t;
 
 /* One configured <Value>: where to find a number in the reply and how to
@@ -63,9 +64,15 @@ typedef struct ubus_value_s {
    * sanitised. */
   char *name_base;
   char *name_type_instance;
-  char *name;         /* lookup values only */
-  ubus_name_t *names; /* lookup values: the table from the last reply */
+  char *name; /* lookup values only */
+  /* Lookup values: the table from the last reply. The table and its
+   * strings are kept and reused, so refilling allocates nothing once they
+   * are large enough. */
+  ubus_name_t *names;
   size_t names_num;
+  size_t names_size; /* allocated entries */
+  char *strings;
+  size_t strings_size; /* allocated bytes */
   /* The lookup of each "*" in path order, NULL where it has no mark;
    * resolved at init. */
   const struct ubus_value_s **marks;
@@ -163,19 +170,13 @@ static bool ubus_thread_started;
 /* Written to at shutdown to stop the thread. */
 static int wake_pipe[2] = {-1, -1};
 
-static void names_free(ubus_name_t *names, size_t num) {
-  for (size_t i = 0; i < num; i++) {
-    sfree(names[i].key);
-    sfree(names[i].name);
-  }
-  sfree(names);
-}
-
 static void value_free(ubus_value_t *v) {
   ubus_path_free(&v->steps);
-  names_free(v->names, v->names_num);
-  v->names = NULL;
+  sfree(v->names);
   v->names_num = 0;
+  v->names_size = 0;
+  sfree(v->strings);
+  v->strings_size = 0;
   sfree(v->name);
   sfree(v->marks);
   sfree(v->path);
@@ -527,9 +528,10 @@ static int value_names_set(const ubus_query_t *q, ubus_value_t *v) {
 /* Fills plugin, plugin_instance, type and type_instance of vl for a value
  * matched with the wildcard key (NULL without a wildcard). Sanitising works
  * character by character, so only key needs it here. */
-static void value_identity(const ubus_value_t *v, const char *key,
-                           value_list_t *vl) {
-  sstrncpy(vl->plugin, "ubus", sizeof(vl->plugin));
+/* Sets vl's plugin instance for v and the matched keys joined in key (NULL
+ * without a wildcard). */
+static void value_plugin_instance(const ubus_value_t *v, const char *key,
+                                  value_list_t *vl) {
   if (key != NULL) {
     size_t skip = strlen(v->name_base) + 1;
     snprintf(vl->plugin_instance, sizeof(vl->plugin_instance), "%s-%s",
@@ -539,6 +541,12 @@ static void value_identity(const ubus_value_t *v, const char *key,
   } else {
     sstrncpy(vl->plugin_instance, v->name_base, sizeof(vl->plugin_instance));
   }
+}
+
+static void value_identity(const ubus_value_t *v, const char *key,
+                           value_list_t *vl) {
+  sstrncpy(vl->plugin, "ubus", sizeof(vl->plugin));
+  value_plugin_instance(v, key, vl);
   sstrncpy(vl->type, v->type, sizeof(vl->type));
   sstrncpy(vl->type_instance, v->name_type_instance, sizeof(vl->type_instance));
 }
@@ -668,37 +676,113 @@ static const char *keys_join(const ubus_value_t *v, const char *const *keys,
   return out;
 }
 
+/* What dispatch_leaf() keeps between the values of one reply: the value
+ * list it fills, and what the plugin instance in it was made from, so the
+ * values found under one matched key (a client's signal and counters) are
+ * named once. */
+#define NAME_CACHE_WILDCARDS 8
+typedef struct {
+  value_list_t vl;
+  bool cached;
+  const char *base; /* name_base */
+  size_t keys_num;
+  const ubus_value_t *marks[NAME_CACHE_WILDCARDS];
+  char keys[2 * DATA_MAX_NAME_LEN]; /* the matched keys, each ending in 0 */
+} dispatch_ctx_t;
+
+/* Whether d's plugin instance is the one v and keys give. */
+static bool name_cached(const dispatch_ctx_t *d, const ubus_value_t *v,
+                        const char *const *keys, size_t keys_num) {
+  const char *k = d->keys;
+
+  if (!d->cached || d->keys_num != keys_num ||
+      strcmp(d->base, v->name_base) != 0)
+    return false;
+  for (size_t i = 0; i < keys_num; i++) {
+    const ubus_value_t *mark = v->marks != NULL ? v->marks[i] : NULL;
+    if (d->marks[i] != mark || strcmp(k, keys[i]) != 0)
+      return false;
+    k += strlen(k) + 1;
+  }
+  return true;
+}
+
+/* Remembers what d's plugin instance was made from, if it fits. */
+static void name_cache(dispatch_ctx_t *d, const ubus_value_t *v,
+                       const char *const *keys, size_t keys_num) {
+  size_t len = 0;
+
+  d->cached = false;
+  if (keys_num > NAME_CACHE_WILDCARDS)
+    return;
+  for (size_t i = 0; i < keys_num; i++) {
+    size_t n = strlen(keys[i]) + 1;
+    if (len + n > sizeof(d->keys))
+      return;
+    memcpy(d->keys + len, keys[i], n);
+    len += n;
+    d->marks[i] = v->marks != NULL ? v->marks[i] : NULL;
+  }
+  d->base = v->name_base;
+  d->keys_num = keys_num;
+  d->cached = true;
+}
+
 static void dispatch_leaf(const ubus_query_t *q, const ubus_value_t *v,
                           const char *const *keys, size_t keys_num,
                           struct blob_attr *leaf, void *ctx) {
-  value_list_t vl = VALUE_LIST_INIT;
+  dispatch_ctx_t *d = ctx;
+  value_list_t *vl = &d->vl;
   value_t value;
-  char joined[2 * DATA_MAX_NAME_LEN];
 
-  (void)ctx;
   if (value_convert(leaf, v->ds_type, &value) != 0) {
     DEBUG("ubus plugin: query \"%s\": \"%s\" does not fit type \"%s\"", q->name,
           v->path, v->type);
     return;
   }
-  value_identity(v, keys_join(v, keys, keys_num, joined, sizeof(joined)), &vl);
-  vl.values = &value;
-  vl.values_len = 1;
-  vl.interval = q->interval;
-  plugin_dispatch_values(&vl);
+  if (!name_cached(d, v, keys, keys_num)) {
+    char joined[2 * DATA_MAX_NAME_LEN];
+    value_plugin_instance(
+        v, keys_join(v, keys, keys_num, joined, sizeof(joined)), vl);
+    name_cache(d, v, keys, keys_num);
+  }
+  sstrncpy(vl->type, v->type, sizeof(vl->type));
+  sstrncpy(vl->type_instance, v->name_type_instance, sizeof(vl->type_instance));
+  vl->values = &value;
+  vl->values_len = 1;
+  vl->interval = q->interval;
+  plugin_dispatch_values(vl);
 }
 
-/* Collects the strings a lookup value's path finds into a new table. */
+/* Refills a lookup value's table with the strings its path finds. */
 typedef struct {
-  ubus_name_t *names;
-  size_t num;
-  size_t size; /* allocated entries */
+  ubus_value_t *v;
+  size_t num;  /* entries filled */
+  size_t used; /* bytes of strings used */
 } names_collect_t;
+
+/* Grows *buf to hold at least need elements of size bytes. */
+static bool grow(void *buf, size_t *size, size_t need, size_t elem) {
+  void **p = buf;
+  size_t n = *size > 0 ? *size : 16;
+
+  if (need <= *size)
+    return true;
+  while (n < need)
+    n *= 2;
+  void *grown = realloc(*p, n * elem);
+  if (grown == NULL)
+    return false;
+  *p = grown;
+  *size = n;
+  return true;
+}
 
 static void collect_name(const ubus_query_t *q, const ubus_value_t *v,
                          const char *const *keys, size_t keys_num,
                          struct blob_attr *leaf, void *ctx) {
   names_collect_t *c = ctx;
+  ubus_value_t *lookup = c->v;
   const char *name = blobmsg_get_string(leaf);
   /* A lookup path has exactly one "*": its key is what marks look up. */
   const char *key = keys_num == 1 ? keys[0] : NULL;
@@ -707,23 +791,20 @@ static void collect_name(const ubus_query_t *q, const ubus_value_t *v,
   (void)v;
   if (key == NULL || name == NULL || name[0] == '\0')
     return;
-  if (c->num == c->size) {
-    size_t size = c->size > 0 ? 2 * c->size : 16;
-    ubus_name_t *names = realloc(c->names, size * sizeof(*names));
-    if (names == NULL)
-      return;
-    c->names = names;
-    c->size = size;
-  }
-  ubus_name_t *n = &c->names[c->num];
-  n->order = c->num;
-  n->key = strdup(key);
-  n->name = strdup(name);
-  if (n->key == NULL || n->name == NULL) {
-    sfree(n->key);
-    sfree(n->name);
+  size_t key_len = strlen(key) + 1, name_len = strlen(name) + 1;
+  if (!grow(&lookup->names, &lookup->names_size, c->num + 1,
+            sizeof(*lookup->names)) ||
+      !grow(&lookup->strings, &lookup->strings_size,
+            c->used + key_len + name_len, 1))
     return;
-  }
+  ubus_name_t *n = &lookup->names[c->num];
+  n->order = c->num;
+  n->key_off = c->used;
+  memcpy(lookup->strings + c->used, key, key_len);
+  c->used += key_len;
+  n->name_off = c->used;
+  memcpy(lookup->strings + c->used, name, name_len);
+  c->used += name_len;
   c->num++;
 }
 
@@ -734,22 +815,30 @@ static void query_dispatch_reply(ubus_query_t *q, struct blob_attr *msg) {
     query_parts_free(q);
     return;
   }
+  dispatch_ctx_t d = {.vl = VALUE_LIST_INIT};
+  sstrncpy(d.vl.plugin, "ubus", sizeof(d.vl.plugin));
   for (size_t i = 0; i < q->parts_num; i++) {
     const walk_part_t *part = &q->parts[i];
     ubus_value_t *v = part->lookup;
 
     if (v == NULL) {
-      part_walk(q, part, msg, dispatch_leaf, NULL);
+      part_walk(q, part, msg, dispatch_leaf, &d);
       continue;
     }
+    /* A lookup refilled here may rename what later parts dispatch. */
+    d.cached = false;
     if (msg == NULL)
       continue;
-    names_collect_t c = {0};
+    names_collect_t c = {.v = v};
     part_walk(q, part, msg, collect_name, &c);
+    /* strings may have moved while growing: set the pointers now. */
+    for (size_t j = 0; j < c.num; j++) {
+      ubus_name_t *n = &v->names[j];
+      n->key = v->strings + n->key_off;
+      n->name = v->strings + n->name_off;
+    }
     if (c.num > 1)
-      qsort(c.names, c.num, sizeof(*c.names), name_compare);
-    names_free(v->names, v->names_num);
-    v->names = c.names;
+      qsort(v->names, c.num, sizeof(*v->names), name_compare);
     v->names_num = c.num;
   }
 }

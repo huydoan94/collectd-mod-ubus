@@ -1242,8 +1242,12 @@ static void tree_equals_single_walks(ubus_query_t *q, struct blob_attr *msg) {
   int n = stub_dispatches_num;
   memcpy(tree, stub_dispatches, sizeof(tree));
   stub_reset();
-  for (size_t i = 0; i < q->values_num; i++)
-    reply_walk(q, &q->values[i], msg, dispatch_leaf, NULL);
+  for (size_t i = 0; i < q->values_num; i++) {
+    /* A fresh context per value: no name is reused across values here. */
+    dispatch_ctx_t d = {.vl = VALUE_LIST_INIT};
+    sstrncpy(d.vl.plugin, "ubus", sizeof(d.vl.plugin));
+    reply_walk(q, &q->values[i], msg, dispatch_leaf, &d);
+  }
   EXPECT(stub_dispatches_num == n);
   if (stub_dispatches_num != n || n >= STUB_MAX)
     return;

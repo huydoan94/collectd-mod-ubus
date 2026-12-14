@@ -88,6 +88,8 @@ gauge_t *uc_get_rate(const data_set_t *ds, const value_list_t *vl) {
 
 /* Config and registration run against real collectd in the integration
  * test; unit tests never reach them. */
+/* tests/bench.c brings working ones. */
+#ifndef STUBS_REAL_CONFIG
 int cf_util_get_string(const oconfig_item_t *ci, char **ret_string) {
   (void)ci;
   (void)ret_string;
@@ -103,6 +105,8 @@ int cf_util_get_cdtime(const oconfig_item_t *ci, cdtime_t *ret_value) {
   (void)ret_value;
   abort();
 }
+#endif
+
 int plugin_register_complex_config(const char *type,
                                    int (*callback)(oconfig_item_t *)) {
   (void)type;
