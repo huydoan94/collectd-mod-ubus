@@ -541,6 +541,70 @@ case_shared_call() {
 
 # A slow shared call: one call per reply for the group, late replies feed
 # both queries, one warning naming both.
+# csv_max_gap PLUGIN_INSTANCE TYPE_INSTANCE: the longest time between two
+# values written, in milliseconds.
+csv_max_gap() {
+	f=$(ls "$dir/csv/it/ubus-$1/$2"-* 2>/dev/null | tail -n 1)
+	[ -n "$f" ] && grep -v epoch "$f" | cut -d, -f1 |
+		awk 'NR > 1 && $1 - p > m { m = $1 - p } { p = $1 } END { printf "%d\n", m * 1000 }'
+}
+
+# Slow objects, each waited for up to Timeout, must not hold up a fast
+# query: its values keep their interval.
+case_slow_others_on_time() {
+	json reply.json "$system_json"
+	start_ubusd
+	start_object test test "$dir/reply.json"
+	slow_queries=
+	for slow in slow1 slow2 slow3; do
+		start_object "$slow" "$slow" "$dir/reply.json"
+		slow_queries="$slow_queries
+  <Query \"$slow\">
+    Object \"$slow\"
+    Method \"slow\"
+    Args \"{\\\"ms\\\": 5000}\"
+    <Value>
+      Path \"uptime\"
+      Type \"uptime\"
+    </Value>
+  </Query>"
+	done
+	write_conf "  Timeout 900
+$basic_queries$slow_queries"
+	start_collectd
+	wait_for 10 '[ "$(csv_lines test gauge-free)" -ge 1 ]' || fail "no values at start"
+	sleep 12
+	gap=$(csv_max_gap test gauge-free)
+	[ "${gap:-99999}" -le 1500 ] || fail "fast query held up: ${gap} ms between two values"
+	[ "$(csv_lines slow1 uptime)" -ge 1 ] || fail "slow replies not dispatched"
+	alive
+}
+
+# collectd stops promptly and cleanly while a call is in flight.
+case_shutdown_in_flight() {
+	json reply.json "$system_json"
+	start_ubusd
+	start_object slowobj slowobj "$dir/reply.json"
+	write_conf '  <Query "slow">
+    Object "slowobj"
+    Method "slow"
+    Args "{\"ms\": 8000}"
+    <Value>
+      Path "uptime"
+      Type "uptime"
+    </Value>
+  </Query>'
+	start_collectd
+	wait_for 10 '[ "$(log_count warning "slow.*still waiting")" -ge 1 ]' ||
+		fail "the call was not in flight"
+	kill "$pid_collectd"
+	wait_for 5 '! kill -0 "$pid_collectd" 2>/dev/null' ||
+		fail "collectd did not stop within 5 s"
+	grep -q 'Exiting normally' "$dir/collectd.log" || fail "collectd did not exit normally"
+	grep -q 'AddressSanitizer\|runtime error' "$dir/collectd.out" && fail "sanitizer report"
+	pid_collectd=
+}
+
 case_shared_slow() {
 	json reply.json "$system_json"
 	start_ubusd
@@ -715,7 +779,7 @@ $q
   </Query>' 'calling system reboot is refused'
 }
 
-all="basic args brackets map shared_call shared_slow object_missing object_restart ubusd_restart ubusd_late timeout slow_no_hammer reply_changes object_flapping ubusd_killed_mid_call ubusd_frozen bad_config"
+all="basic args brackets map shared_call shared_slow slow_others_on_time shutdown_in_flight object_missing object_restart ubusd_restart ubusd_late timeout slow_no_hammer reply_changes object_flapping ubusd_killed_mid_call ubusd_frozen bad_config"
 [ ! -x "$tree/collectd" ] || [ ! -f "$tree/.libs/ubus.so" ] && {
 	echo "integration: CANNOT TEST: build with tools/host-collectd.sh first"
 	exit 1

@@ -129,3 +129,12 @@ int plugin_register_complex_read(const char *group, const char *name,
   (void)user_data;
   return 0;
 }
+
+int plugin_thread_create(pthread_t *thread, void *(*start_routine)(void *),
+                         void *arg, char const *name) {
+  (void)thread;
+  (void)start_routine;
+  (void)arg;
+  (void)name;
+  return ENOSYS;
+}

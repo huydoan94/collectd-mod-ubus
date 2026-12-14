@@ -117,20 +117,24 @@ typedef struct {
   c_complain_t complaint; /* logs a failed call once, and its recovery */
   uint32_t object_id;     /* from the last lookup ... */
   uint64_t object_conn;   /* ... on connection ubus_conn; 0: none */
+  cdtime_t interval;      /* of its queries */
+  cdtime_t next;          /* when the next call is due (monotonic clock) */
   /* The call in flight. A call never has more than one: while it waits
-   * for its reply, reads send nothing (see call_read()). */
+   * for its reply, nothing new is sent (see call_tick()). */
   struct ubus_request req;
   bool in_flight;
-  cdtime_t sent;   /* when the call in flight was sent */
-  int last_status; /* of the last call that completed */
+  cdtime_t sent;  /* when the call in flight was sent (monotonic clock) */
+  bool warned;    /* "still waiting" was checked for the call in flight */
+  bool looked_up; /* the call in flight followed a fresh lookup */
+  bool retry;     /* call again at once: the cached object id was stale */
 } ubus_call_t;
 
 /* A call still in flight after this long is given up (its reply was lost)
- * and the next read sends a new one. */
+ * and the next one is sent. */
 #define IN_FLIGHT_MAX TIME_T_TO_CDTIME_T(60)
 
-/* call_read() result: the call is still in flight; nothing was sent. */
-#define CALL_IN_FLIGHT (-1)
+/* How often to try to connect to ubusd while it is gone. */
+#define RECONNECT_INTERVAL TIME_T_TO_CDTIME_T(1)
 
 static char *conf_socket; /* NULL: the libubus default */
 static int conf_timeout_ms = 2000;
@@ -146,14 +150,18 @@ static size_t queries_num;
 static ubus_call_t **calls;
 static size_t calls_num;
 
-/* One connection shared by all queries. A ubus_context is not safe for
- * concurrent requests and collectd runs read callbacks on several threads,
- * so every use of it holds ubus_lock. */
+/* One connection shared by all queries, used only by the plugin's own
+ * thread (ubus_thread_main()): it sends every call when it is due and
+ * dispatches each reply when it arrives, so a slow object delays only its
+ * own queries, and collectd's read threads never wait on ubus. */
 static struct ubus_context *ubus_ctx;
-static pthread_mutex_t ubus_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Counts successful (re)connections. Object ids belong to one ubusd, so a
  * query's cached id is only used on the connection it was looked up on. */
 static uint64_t ubus_conn;
+static pthread_t ubus_thread;
+static bool ubus_thread_started;
+/* Written to at shutdown to stop the thread. */
+static int wake_pipe[2] = {-1, -1};
 
 static void names_free(ubus_name_t *names, size_t num) {
   for (size_t i = 0; i < num; i++) {
@@ -1203,6 +1211,7 @@ static int calls_add(ubus_query_t *q) {
     if (c == NULL)
       return -1;
     C_COMPLAIN_INIT(&c->complaint);
+    c->interval = q->interval;
     calls[calls_num++] = c;
   }
   ubus_query_t **qs = realloc(c->queries, (c->queries_num + 1) * sizeof(*qs));
@@ -1234,15 +1243,29 @@ static void query_reply(struct ubus_request *req, int type,
     query_dispatch_reply(c->queries[i], msg);
 }
 
-/* Whether libubus saw the socket close. A send to a dead ubusd returns
- * UBUS_STATUS_INVALID_ARGUMENT but marks the socket eof. Must hold
- * ubus_lock. */
-static bool connection_lost(void) {
-  const struct uloop_fd *sock = &ubus_ctx->sock;
-  return sock->eof;
+/* The monotonic clock: calls are scheduled with it, so a clock step (NTP
+ * at boot) neither stops calls nor sends a burst of them. */
+static cdtime_t mono_now(void) {
+  struct timespec ts;
+
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return TIME_T_TO_CDTIME_T((uint64_t)ts.tv_sec) +
+         NS_TO_CDTIME_T((uint64_t)ts.tv_nsec);
 }
 
-/* Looks up c's object id on the current connection. Must hold ubus_lock. */
+/* Whether the connection to ubusd is up. A send to a dead ubusd returns
+ * UBUS_STATUS_INVALID_ARGUMENT but marks the socket eof. */
+static bool connected(void) {
+  if (ubus_ctx == NULL)
+    return false;
+  const struct uloop_fd *sock = &ubus_ctx->sock;
+  return !sock->eof;
+}
+
+/* Looks up c's object id on the current connection. ubusd answers this
+ * itself, without asking the object, but ubus_lookup_id() has no timeout:
+ * the id is kept and looked up again only when the object is gone (it may
+ * have restarted under a new id) and after a reconnect. */
 static int call_lookup(ubus_call_t *c) {
   const ubus_query_t *q = c->queries[0];
   uint32_t id;
@@ -1255,17 +1278,37 @@ static int call_lookup(ubus_call_t *c) {
   return status;
 }
 
+static void call_failed(ubus_call_t *c, int status) {
+  const ubus_query_t *q = c->queries[0];
+
+  c_complain_once(LOG_WARNING, &c->complaint,
+                  "ubus plugin: %s: calling %s %s failed: %s", c->label,
+                  q->object, q->method, ubus_strerror(status));
+}
+
 /* libubus completion callback of a call: the reply's data, if any, was
  * already dispatched by query_reply(). */
 static void call_complete(struct ubus_request *req, int status) {
   ubus_call_t *c = req->priv;
+
   c->in_flight = false;
-  c->last_status = status;
+  if (status == 0) {
+    /* A reply later than Timeout is dispatched but is no recovery. */
+    if (mono_now() - c->sent < MS_TO_CDTIME_T((uint64_t)conf_timeout_ms))
+      c_release(LOG_INFO, &c->complaint, "ubus plugin: %s recovered", c->label);
+  } else if (status == UBUS_STATUS_NOT_FOUND && !c->looked_up) {
+    /* A cached id of an object that restarted: look it up and call again
+     * at once. */
+    c->object_conn = 0;
+    c->retry = true;
+  } else {
+    call_failed(c, status);
+  }
 }
 
 /* Drops c's call in flight, so its request is off libubus's list before the
  * request is reused, the connection is renewed or the context is freed. A
- * reply that still comes is ignored. Must hold ubus_lock. */
+ * reply that still comes is ignored. */
 static void call_drop(ubus_call_t *c) {
   if (c->in_flight && ubus_ctx != NULL)
     ubus_abort_request(ubus_ctx, &c->req);
@@ -1277,137 +1320,145 @@ static void calls_drop_all(void) {
     call_drop(calls[i]);
 }
 
-/* Handles what ubusd has sent, waiting up to timeout_ms for something to
- * arrive: replies to calls in flight, of any call, are dispatched here.
- * On a closed socket libubus completes every call in flight. Must hold
- * ubus_lock. */
-static void ubus_receive(int timeout_ms) {
-  struct uloop_fd *sock = &ubus_ctx->sock;
-  struct pollfd pfd = {.fd = sock->fd, .events = POLLIN};
-
-  if (poll(&pfd, 1, timeout_ms) > 0)
-    ubus_handle_event(ubus_ctx);
-}
-
-/* Sends c without waiting for the reply. Must hold ubus_lock. */
-static int call_send(ubus_call_t *c) {
+/* Sends c without waiting for its reply. */
+static int call_send(ubus_call_t *c, cdtime_t now) {
   ubus_query_t *q = c->queries[0];
   struct blob_buf *args = &q->args;
   struct ubus_request *req = &c->req;
   int status =
       ubus_invoke_async(ubus_ctx, c->object_id, q->method, args->head, req);
+
   if (status != 0)
     return status;
   req->data_cb = query_reply;
   req->complete_cb = call_complete;
   req->priv = c;
   c->in_flight = true;
-  c->sent = cdtime();
+  c->sent = now;
+  c->warned = false;
   ubus_complete_request_async(ubus_ctx, req);
   return 0;
 }
 
-/* Waits up to conf_timeout_ms for c to complete. Returns its status, or
- * CALL_IN_FLIGHT if it has not answered yet. Must hold ubus_lock. */
-static int call_wait(ubus_call_t *c) {
-  cdtime_t end = cdtime() + MS_TO_CDTIME_T((uint64_t)conf_timeout_ms);
-
-  while (c->in_flight && !connection_lost()) {
-    cdtime_t now = cdtime();
-    if (now >= end)
-      break;
-    ubus_receive((int)CDTIME_T_TO_MS(end - now) + 1);
-  }
-  return c->in_flight ? CALL_IN_FLIGHT : c->last_status;
+/* The due time after next: one interval later, or one interval from now
+ * when calls were missed. */
+static cdtime_t due_after(cdtime_t next, cdtime_t interval, cdtime_t now) {
+  next += interval;
+  return next > now ? next : now + interval;
 }
 
-/* Reads once for c. Must hold ubus_lock. Returns 0, UBUS_STATUS_* (with
- * UBUS_STATUS_CONNECTION_FAILED whenever the connection is gone), or
- * CALL_IN_FLIGHT when the call is still waiting for its reply.
- *
- * At most one call is in flight. A read first handles replies that arrived
- * since the last read (dispatching their values now, as the newest), then
- * sends nothing while c is still in flight; otherwise it sends the next
- * call and waits up to Timeout. A call that does not answer in time stays
- * in flight, so a service slower than the interval gets one call per reply
- * rather than one per interval.
- *
- * The object id is looked up once and kept: ubus_lookup_id() has no
- * timeout. It is looked up again when the object is gone (it may have
- * restarted under a new id) and after a reconnect. */
-static int call_read(ubus_call_t *c) {
-  if (ubus_ctx == NULL) {
-    ubus_ctx = ubus_connect(conf_socket);
-    if (ubus_ctx == NULL)
-      return UBUS_STATUS_CONNECTION_FAILED;
-    ubus_conn++;
-  }
-
-  ubus_receive(0);
-  if (connection_lost())
-    return UBUS_STATUS_CONNECTION_FAILED;
-  if (c->in_flight) {
-    if (cdtime() - c->sent < IN_FLIGHT_MAX)
-      return CALL_IN_FLIGHT;
-    call_drop(c);
-  }
-
-  bool looked_up = false;
-  int status = 0;
-  for (int attempt = 0; attempt < 2; attempt++) {
-    if (c->object_conn != ubus_conn) {
-      status = call_lookup(c);
-      looked_up = true;
+/* Does what is due for c at now: sends its next call, unless the last one
+ * is still in flight, and warns once when a call has waited longer than
+ * Timeout. A call that does not answer in time stays in flight, so a
+ * service slower than the interval gets one call per reply rather than one
+ * per interval; its late reply is still dispatched when it comes. */
+static void call_tick(ubus_call_t *c, cdtime_t now) {
+  if (c->retry || now >= c->next) {
+    if (!c->retry)
+      c->next = due_after(c->next, c->interval, now);
+    c->retry = false;
+    if (!connected()) {
+      call_failed(c, UBUS_STATUS_CONNECTION_FAILED);
+      return;
     }
-    if (status == 0)
-      status = call_send(c);
-    if (status == 0)
-      status = call_wait(c);
-    /* A cached id of an object that restarted: look it up and call again. */
-    if (status != UBUS_STATUS_NOT_FOUND || looked_up || connection_lost())
-      break;
-    c->object_conn = 0;
-  }
-  return connection_lost() ? UBUS_STATUS_CONNECTION_FAILED : status;
-}
-
-static int ubus_plugin_read(user_data_t *ud) {
-  ubus_call_t *c = ud->data;
-  const ubus_query_t *q = c->queries[0];
-  cdtime_t waited = 0;
-  int status;
-
-  pthread_mutex_lock(&ubus_lock);
-  status = call_read(c);
-  /* ubusd restarted or went away: libubus does not reconnect by itself
-   * outside uloop. Drop the calls in flight, reconnect once and retry once
-   * per interval. */
-  if (status == UBUS_STATUS_CONNECTION_FAILED && ubus_ctx != NULL) {
-    calls_drop_all();
-    if (ubus_reconnect(ubus_ctx, conf_socket) == 0) {
-      ubus_conn++;
-      status = call_read(c);
+    if (c->in_flight && now - c->sent >= IN_FLIGHT_MAX)
+      call_drop(c);
+    if (!c->in_flight) {
+      int status = 0;
+      c->looked_up = c->object_conn != ubus_conn;
+      if (c->looked_up)
+        status = call_lookup(c);
+      if (status == 0 && connected())
+        status = call_send(c, now);
+      if (status != 0)
+        call_failed(c, connected() ? status : UBUS_STATUS_CONNECTION_FAILED);
     }
   }
-  if (status == CALL_IN_FLIGHT)
-    waited = cdtime() - c->sent;
-  pthread_mutex_unlock(&ubus_lock);
 
-  if (status == 0)
-    c_release(LOG_INFO, &c->complaint, "ubus plugin: %s recovered", c->label);
-  else if (status == CALL_IN_FLIGHT)
+  if (c->in_flight && !c->warned &&
+      now - c->sent >= MS_TO_CDTIME_T((uint64_t)conf_timeout_ms)) {
+    const ubus_query_t *q = c->queries[0];
+    c->warned = true;
     c_complain_once(LOG_WARNING, &c->complaint,
                     "ubus plugin: %s: still waiting for the reply to the call "
                     "of %s %s made %.1f s ago; not calling again until it "
                     "answers",
-                    c->label, q->object, q->method, CDTIME_T_TO_DOUBLE(waited));
-  else
-    c_complain_once(LOG_WARNING, &c->complaint,
-                    "ubus plugin: %s: calling %s %s failed: %s", c->label,
-                    q->object, q->method, ubus_strerror(status));
-  /* Always 0: a failing read callback is suspended by collectd for growing
-   * periods, which would delay recovery after ubusd or the object return. */
-  return 0;
+                    c->label, q->object, q->method,
+                    CDTIME_T_TO_DOUBLE(now - c->sent));
+  }
+}
+
+/* The earliest time c needs attention: its next call, or its Timeout. */
+static cdtime_t call_deadline(const ubus_call_t *c) {
+  cdtime_t when = c->retry ? 0 : c->next;
+
+  if (c->in_flight && !c->warned) {
+    cdtime_t late = c->sent + MS_TO_CDTIME_T((uint64_t)conf_timeout_ms);
+    if (late < when)
+      when = late;
+  }
+  return when;
+}
+
+/* Connects, or reconnects after ubusd went away, at most once per
+ * RECONNECT_INTERVAL. libubus does not reconnect by itself outside uloop
+ * (which the plugin cannot use: it takes over collectd's signals). */
+static void connection_check(cdtime_t now, cdtime_t *next_try) {
+  if (connected() || now < *next_try)
+    return;
+  *next_try = now + RECONNECT_INTERVAL;
+  if (ubus_ctx == NULL) {
+    ubus_ctx = ubus_connect(conf_socket);
+    if (ubus_ctx != NULL)
+      ubus_conn++;
+    return;
+  }
+  calls_drop_all();
+  if (ubus_reconnect(ubus_ctx, conf_socket) == 0)
+    ubus_conn++;
+}
+
+static void *ubus_thread_main(void *arg) {
+  cdtime_t next_try = 0;
+
+  (void)arg;
+  for (;;) {
+    cdtime_t now = mono_now();
+
+    connection_check(now, &next_try);
+    for (size_t i = 0; i < calls_num; i++)
+      call_tick(calls[i], now);
+
+    /* Sleep until the next call or Timeout is due, a reply arrives, or
+     * shutdown; while disconnected, until the next try to connect. */
+    cdtime_t wake = now + TIME_T_TO_CDTIME_T(1);
+    for (size_t i = 0; i < calls_num; i++) {
+      cdtime_t when = call_deadline(calls[i]);
+      if (when < wake)
+        wake = when;
+    }
+    if (!connected() && next_try < wake)
+      wake = next_try;
+    now = mono_now();
+    int timeout_ms = wake > now ? (int)CDTIME_T_TO_MS(wake - now) + 1 : 0;
+
+    const struct uloop_fd *sock = connected() ? &ubus_ctx->sock : NULL;
+    struct pollfd pfd[2] = {
+        {.fd = wake_pipe[0], .events = POLLIN},
+        {.fd = sock != NULL ? sock->fd : -1, .events = POLLIN},
+    };
+    if (poll(pfd, 2, timeout_ms) < 0 && errno != EINTR) {
+      ERROR("ubus plugin: poll failed: %s", STRERRNO);
+      break;
+    }
+    if (pfd[0].revents != 0)
+      break;
+    /* Replies are dispatched here. On a closed socket libubus completes
+     * every call in flight. */
+    if (pfd[1].revents != 0)
+      ubus_handle_event(ubus_ctx);
+  }
+  return NULL;
 }
 
 static int ubus_plugin_init(void) {
@@ -1432,38 +1483,57 @@ static int ubus_plugin_init(void) {
   }
 
   for (size_t i = 0; i < calls_num; i++) {
-    ubus_call_t *c = calls[i];
+    const ubus_call_t *c = calls[i];
     const ubus_query_t *q = c->queries[0];
-    char name[DATA_MAX_NAME_LEN];
 
     if (c->queries_num > 1)
       INFO("ubus plugin: %s share one call of %s %s", c->label, q->object,
            q->method);
-    snprintf(name, sizeof(name), "ubus-%s", q->name);
-    plugin_register_complex_read("ubus", name, ubus_plugin_read, q->interval,
-                                 &(user_data_t){.data = c});
   }
 
-  pthread_mutex_lock(&ubus_lock);
   ubus_ctx = ubus_connect(conf_socket);
-  bool connected = ubus_ctx != NULL;
-  if (connected)
+  if (ubus_ctx != NULL)
     ubus_conn++;
-  pthread_mutex_unlock(&ubus_lock);
-  if (!connected)
-    WARNING("ubus plugin: cannot connect to ubus%s%s; retrying on every read",
+  else
+    WARNING("ubus plugin: cannot connect to ubus%s%s; retrying every second",
             conf_socket != NULL ? " at " : "",
             conf_socket != NULL ? conf_socket : "");
+
+  if (pipe(wake_pipe) != 0) {
+    ERROR("ubus plugin: pipe failed: %s", STRERRNO);
+    return -1;
+  }
+  int status =
+      plugin_thread_create(&ubus_thread, ubus_thread_main, NULL, "ubus");
+  if (status != 0) {
+    ERROR("ubus plugin: cannot start its thread: %s", STRERROR(status));
+    return -1;
+  }
+  ubus_thread_started = true;
   return 0;
 }
 
 static int ubus_plugin_shutdown(void) {
-  pthread_mutex_lock(&ubus_lock);
+  if (ubus_thread_started) {
+    char stop = 0;
+    if (write(wake_pipe[1], &stop, 1) != 1) {
+      /* The thread still uses the queries: leave them to the exit. */
+      ERROR("ubus plugin: cannot stop its thread: %s", STRERRNO);
+      return -1;
+    }
+    pthread_join(ubus_thread, NULL);
+    ubus_thread_started = false;
+  }
+  for (int i = 0; i < 2; i++) {
+    if (wake_pipe[i] >= 0)
+      close(wake_pipe[i]);
+    wake_pipe[i] = -1;
+  }
+
   calls_drop_all();
   if (ubus_ctx != NULL)
     ubus_free(ubus_ctx);
   ubus_ctx = NULL;
-  pthread_mutex_unlock(&ubus_lock);
 
   for (size_t i = 0; i < calls_num; i++)
     call_free(calls[i]);
