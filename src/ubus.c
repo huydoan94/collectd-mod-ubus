@@ -22,122 +22,173 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  * DEALINGS IN THE SOFTWARE.
  *
- * Dispatches numbers from ubus method replies. rpcd's collectd.ubus (a
- * ucode script shipped with this plugin) makes the calls and applies the
- * paths.
+ * Reads numeric fields from ubus method replies on OpenWrt and dispatches
+ * them as collectd values.
  **/
 
 #include "collectd.h"
 
 #include "plugin.h"
 #include "utils/common/common.h"
+#include "utils/ubus_path/ubus_path.h"
 #include "utils_complain.h"
 
 #include <libubox/blobmsg.h>
 #include <libubox/blobmsg_json.h>
 #include <libubus.h>
 
-#define RPC_OBJECT "collectd.ubus"
+#include <poll.h>
 
-/* blobmsg_check_attr()'s second argument. */
-#define ATTR_NAMED true
-#define ATTR_IN_ARRAY false
+/* One entry of a lookup table: a key the lookup path's "*" matched and the
+ * string found there. */
+typedef struct {
+  char *key;
+  char *name;
+  size_t order; /* position in the reply, so equal keys keep it */
+} ubus_name_t;
 
-/* A <Value>; a named <Value NAME> is a lookup, never dispatched. */
+/* One configured <Value>: where to find a number in the reply and how to
+ * name and type it. A named <Value NAME> is a lookup instead: it collects
+ * the strings its path finds into a table, which marks {query.NAME} in
+ * other paths use to rename keys; it is never dispatched. */
 typedef struct ubus_value_s {
-  char *leaf;
-  char *type;
-  char *type_instance;   /* NULL: rpcd's default (the last key) */
+  char *path;            /* the whole path (query Path and value Path) */
+  ubus_path_t steps;     /* path parsed by ubus_path_parse() */
+  char *type;            /* collectd type, single data source */
+  char *type_instance;   /* NULL: default rule */
   char *plugin_instance; /* NULL: the query name */
-  int ds_type;
-  char *name; /* lookups only */
+  int ds_type;           /* DS_TYPE_*, set at init */
+  /* Ready-made parts of the identifier, set by value_names_set(): the
+   * plugin instance before the matched keys and the type instance, both
+   * sanitised. */
+  char *name_base;
+  char *name_type_instance;
+  char *name;         /* lookup values only */
+  ubus_name_t *names; /* lookup values: the table from the last reply */
+  size_t names_num;
+  /* The lookup of each "*" in path order, NULL where it has no mark;
+   * resolved at init. */
+  const struct ubus_value_s **marks;
 } ubus_value_t;
 
+/* A node of a query's walk tree: one path step, shared by the values whose
+ * paths start with the same steps, so a reply is walked once for all of
+ * them. */
+typedef struct walk_node_s {
+  const ubus_path_step_t *step; /* NULL at the root */
+  long as_index; /* a key step's array index, -1 if not all digits */
+  struct walk_node_s *children;
+  size_t children_num;
+  ubus_value_t **ends; /* the values whose path ends with this step */
+  size_t ends_num;
+} walk_node_t;
+
+/* A run of values walked together. A lookup is a part of its own, so that,
+ * in config order, a value sees the table its lookup had when its part
+ * starts. */
+typedef struct {
+  walk_node_t tree;
+  ubus_value_t *lookup; /* the lookup value of this part, or NULL */
+  size_t wildcards;     /* the most "*" of any path in the tree */
+} walk_part_t;
+
+/* One configured <Query>: a method call and the values taken from its
+ * reply. */
 typedef struct {
   char *name;
   char *object;
   char *method;
-  char *root;
-  struct blob_buf args;
-  cdtime_t interval; /* 0: collectd's global interval */
+  char *root;           /* the query's Path, or NULL */
+  struct blob_buf args; /* message sent with the call; empty without Args */
+  cdtime_t interval;    /* 0: collectd's global interval */
   ubus_value_t *values;
   size_t values_num;
-  bool invalid; /* rpcd reported a path mistake: no longer read */
+  walk_part_t *parts; /* the values as walk trees, built on first use */
+  size_t parts_num;
 } ubus_query_t;
 
-/* One call for all queries with the same Object, Method, Args and
- * interval. */
+/* One ubus call made for every query asking the same: same Object, Method,
+ * Args and interval. Each reply is read by all of its queries, in config
+ * order. */
 typedef struct {
   ubus_query_t **queries; /* the first one's Object, Method, Args are used */
   size_t queries_num;
-  char label[128]; /* for logs */
-  c_complain_t complaint;
-  int status;
-  bool late; /* the last reply was one rpcd kept from a slow call */
+  char *label;            /* 'query "a"' or 'queries "a", "b"', for logs */
+  c_complain_t complaint; /* logs a failed call once, and its recovery */
+  uint32_t object_id;     /* from the last lookup ... */
+  uint64_t object_conn;   /* ... on connection ubus_conn; 0: none */
+  /* The call in flight. A call never has more than one: while it waits
+   * for its reply, reads send nothing (see call_read()). */
+  struct ubus_request req;
+  bool in_flight;
+  cdtime_t sent;   /* when the call in flight was sent */
+  int last_status; /* of the last call that completed */
 } ubus_call_t;
 
-typedef struct {
-  ubus_query_t *query;
-  ubus_value_t *value;
-} ubus_slot_t;
+/* A call still in flight after this long is given up (its reply was lost)
+ * and the next read sends a new one. */
+#define IN_FLIGHT_MAX TIME_T_TO_CDTIME_T(60)
 
-/* One read callback and one request per interval, for all its calls. */
-typedef struct {
-  cdtime_t interval;
-  ubus_call_t **calls;
-  size_t calls_num;
-  struct blob_buf msg;
-  ubus_call_t **sent; /* by call index in msg */
-  size_t sent_num;
-  ubus_slot_t *slots; /* by path index in msg */
-  size_t slots_num;
-  uint32_t object_id;   /* rpcd's object, from the last lookup ... */
-  uint64_t object_conn; /* ... on connection ubus_conn; 0: none */
-  bool dropped; /* the last reply dropped a query: rebuild the request */
-} ubus_read_t;
-
-/* read_once() result besides UBUS_STATUS_*: rpcd's object is missing. */
-#define CALL_NO_RPCD (-2)
+/* call_read() result: the call is still in flight; nothing was sent. */
+#define CALL_IN_FLIGHT (-1)
 
 static char *conf_socket; /* NULL: the libubus default */
 static int conf_timeout_ms = 2000;
 static bool conf_failed;
 
-/* Allocated one by one: read callbacks keep pointers. */
+/* Queries are allocated one by one so the read callbacks can keep a
+ * pointer to theirs. */
 static ubus_query_t **queries;
 static size_t queries_num;
 
-/* Built at init; reads allocated one by one for the read callbacks. */
+/* The calls of the valid queries, built at init; allocated one by one for
+ * the read callbacks. */
 static ubus_call_t **calls;
 static size_t calls_num;
-static ubus_read_t **reads;
-static size_t reads_num;
 
 /* One connection shared by all queries. A ubus_context is not safe for
  * concurrent requests and collectd runs read callbacks on several threads,
  * so every use of it holds ubus_lock. */
 static struct ubus_context *ubus_ctx;
 static pthread_mutex_t ubus_lock = PTHREAD_MUTEX_INITIALIZER;
-/* Counts (re)connections: a cached object id is valid on one. */
+/* Counts successful (re)connections. Object ids belong to one ubusd, so a
+ * query's cached id is only used on the connection it was looked up on. */
 static uint64_t ubus_conn;
 
-static const char *plural(size_t n, const char *one, const char *many) {
-  return n == 1 ? one : many;
-}
-
-static void connected_log(void) {
-  if (ubus_conn == 1)
-    INFO("ubus plugin: connected to ubus at %s",
-         conf_socket != NULL ? conf_socket : "its default socket");
+static void names_free(ubus_name_t *names, size_t num) {
+  for (size_t i = 0; i < num; i++) {
+    sfree(names[i].key);
+    sfree(names[i].name);
+  }
+  sfree(names);
 }
 
 static void value_free(ubus_value_t *v) {
+  ubus_path_free(&v->steps);
+  names_free(v->names, v->names_num);
+  v->names = NULL;
+  v->names_num = 0;
   sfree(v->name);
-  sfree(v->leaf);
+  sfree(v->marks);
+  sfree(v->path);
   sfree(v->type);
   sfree(v->type_instance);
   sfree(v->plugin_instance);
+  sfree(v->name_base);
+  sfree(v->name_type_instance);
 }
+
+static size_t value_wildcards(const ubus_value_t *v) {
+  const ubus_path_t *path = &v->steps;
+  return path->wildcards;
+}
+
+/* Called once per leaf a value's path matches: a number, or a string for a
+ * lookup value. keys[i] is the table key or array index the i-th "*" step
+ * matched; keys_num is the number of "*" steps. */
+typedef void (*walk_cb)(const ubus_query_t *q, const ubus_value_t *v,
+                        const char *const *keys, size_t keys_num,
+                        struct blob_attr *leaf, void *ctx);
 
 static bool attr_is_number(const struct blob_attr *attr) {
   switch (blobmsg_type(attr)) {
@@ -152,7 +203,239 @@ static bool attr_is_number(const struct blob_attr *attr) {
   }
 }
 
-/* Returns -1 when the number does not fit ds_type. */
+static bool attr_is_container(const struct blob_attr *attr) {
+  return blobmsg_type(attr) == BLOBMSG_TYPE_TABLE ||
+         blobmsg_type(attr) == BLOBMSG_TYPE_ARRAY;
+}
+
+/* Parses a key as an array index: decimal digits only. Returns -1 if it is
+ * not one. */
+static long index_parse(const char *key) {
+  char *end;
+  long index;
+
+  if (!isdigit((unsigned char)key[0]))
+    return -1;
+  errno = 0;
+  index = strtol(key, &end, 10);
+  if (errno != 0 || *end != '\0')
+    return -1;
+  return index;
+}
+
+static bool step_equal(const ubus_path_step_t *a, const ubus_path_step_t *b) {
+  if (a->kind != b->kind)
+    return false;
+  return a->kind == UBUS_PATH_INDEX ? a->index == b->index
+                                    : strcmp(a->key, b->key) == 0;
+}
+
+static void tree_free(walk_node_t *node) {
+  for (size_t i = 0; i < node->children_num; i++)
+    tree_free(&node->children[i]);
+  sfree(node->children);
+  sfree(node->ends);
+  node->children_num = 0;
+  node->ends_num = 0;
+}
+
+/* Adds v's path to the tree under node. Returns 0, or -1 when out of
+ * memory. */
+static int tree_add(walk_node_t *node, ubus_value_t *v) {
+  const ubus_path_t *path = &v->steps;
+
+  for (size_t i = 0; i < path->steps_num; i++) {
+    const ubus_path_step_t *step = &path->steps[i];
+    walk_node_t *next = NULL;
+
+    for (size_t j = 0; j < node->children_num && next == NULL; j++) {
+      walk_node_t *child = &node->children[j];
+      if (step_equal(child->step, step))
+        next = child;
+    }
+    if (next == NULL) {
+      walk_node_t *children =
+          realloc(node->children, (node->children_num + 1) * sizeof(*children));
+      if (children == NULL)
+        return -1;
+      node->children = children;
+      next = &children[node->children_num++];
+      *next = (walk_node_t){.step = step,
+                            .as_index = step->kind == UBUS_PATH_KEY
+                                            ? index_parse(step->key)
+                                            : -1};
+    }
+    node = next;
+  }
+  ubus_value_t **ends =
+      realloc(node->ends, (node->ends_num + 1) * sizeof(*ends));
+  if (ends == NULL)
+    return -1;
+  node->ends = ends;
+  node->ends[node->ends_num++] = v;
+  return 0;
+}
+
+/* Whether child number index (key child_key in a table) of a container
+ * matches the step of node. A key step matches a table key, or an array
+ * element when the key is all digits; an index step matches an array
+ * element only. */
+static bool node_matches(const walk_node_t *node, bool is_array, long index,
+                         const char *child_key) {
+  const ubus_path_step_t *step = node->step;
+
+  switch (step->kind) {
+  case UBUS_PATH_ANY:
+    return true;
+  case UBUS_PATH_INDEX:
+    return is_array && step->index == index;
+  default:
+    return is_array ? node->as_index == index
+                    : strcmp(child_key, step->key) == 0;
+  }
+}
+
+/* Matches the children of node against the children in data/len of a
+ * container of blobmsg type container (BLOBMSG_TYPE_TABLE or _ARRAY). A
+ * step other than "*" takes the first child it matches only. keys holds
+ * the keys the "*" steps matched so far. */
+static void walk_tree(const ubus_query_t *q, const walk_node_t *node,
+                      void *data, size_t len, int container, const char **keys,
+                      size_t keys_num, walk_cb cb, void *ctx) {
+  bool is_array = container == BLOBMSG_TYPE_ARRAY;
+  bool done_stack[32];
+  bool *done = done_stack;
+  size_t open = 0; /* steps other than "*" still to match */
+  bool any = false;
+  struct blob_attr *child;
+  size_t rem = len;
+  long index = 0;
+  char index_key[24];
+
+  for (size_t i = 0; i < node->children_num; i++) {
+    const walk_node_t *next = &node->children[i];
+    if (next->step->kind == UBUS_PATH_ANY)
+      any = true;
+    else
+      open++;
+  }
+  if (node->children_num > STATIC_ARRAY_SIZE(done_stack)) {
+    done = calloc(node->children_num, sizeof(*done));
+    if (done == NULL)
+      return;
+  } else {
+    memset(done, 0, sizeof(done_stack));
+  }
+
+  __blob_for_each_attr(child, data, rem) {
+    const char *child_key;
+
+    if (!any && open == 0)
+      break;
+    if (!blobmsg_check_attr(child, !is_array))
+      break;
+    if (is_array) {
+      snprintf(index_key, sizeof(index_key), "%ld", index);
+      child_key = index_key;
+    } else {
+      child_key = blobmsg_name(child);
+    }
+
+    for (size_t i = 0; i < node->children_num; i++) {
+      const walk_node_t *next = &node->children[i];
+      bool wildcard = next->step->kind == UBUS_PATH_ANY;
+
+      if (done[i] || !node_matches(next, is_array, index, child_key))
+        continue;
+      if (!wildcard) {
+        done[i] = true;
+        open--;
+      }
+      /* index_key lives in this frame, so it stays valid while deeper
+       * levels and the callback use it. */
+      size_t matched = keys_num;
+      if (wildcard)
+        keys[matched++] = child_key;
+      for (size_t j = 0; j < next->ends_num; j++) {
+        const ubus_value_t *v = next->ends[j];
+        bool wanted_leaf = v->name != NULL
+                               ? blobmsg_type(child) == BLOBMSG_TYPE_STRING
+                               : attr_is_number(child);
+        if (wanted_leaf) {
+          cb(q, v, keys, matched, child, ctx);
+        } else {
+          DEBUG("ubus plugin: query \"%s\": \"%s\" is not a %s", q->name,
+                v->path, v->name != NULL ? "string" : "number");
+        }
+      }
+      if (next->children_num > 0 && attr_is_container(child))
+        walk_tree(q, next, blobmsg_data(child), blobmsg_data_len(child),
+                  blobmsg_type(child), keys, matched, cb, ctx);
+    }
+    index++;
+  }
+  if (done != done_stack)
+    free(done);
+}
+
+/* Calls cb for every leaf the paths in part match in a ubus reply (a table
+ * of named attributes): numbers, or strings for a lookup. */
+static void part_walk(const ubus_query_t *q, const walk_part_t *part,
+                      struct blob_attr *msg, walk_cb cb, void *ctx) {
+  /* The keys matched so far; on the stack for any usual path. */
+  const char *stack[16];
+  const char **keys = stack;
+
+  if (msg == NULL)
+    return;
+  if (part->wildcards >= STATIC_ARRAY_SIZE(stack)) {
+    keys = calloc(part->wildcards, sizeof(*keys));
+    if (keys == NULL)
+      return;
+  }
+  walk_tree(q, &part->tree, blob_data(msg), blob_len(msg), BLOBMSG_TYPE_TABLE,
+            keys, 0, cb, ctx);
+  if (keys != stack)
+    free(keys);
+}
+
+static void query_parts_free(ubus_query_t *q) {
+  for (size_t i = 0; i < q->parts_num; i++) {
+    walk_part_t *part = &q->parts[i];
+    tree_free(&part->tree);
+  }
+  sfree(q->parts);
+  q->parts_num = 0;
+}
+
+/* Builds q's walk parts: each lookup alone, runs of other values
+ * together, in config order. Returns 0, or -1 when out of memory. */
+static int query_parts_build(ubus_query_t *q) {
+  query_parts_free(q);
+  for (size_t i = 0; i < q->values_num; i++) {
+    ubus_value_t *v = &q->values[i];
+    walk_part_t *part = q->parts_num > 0 ? &q->parts[q->parts_num - 1] : NULL;
+
+    if (part == NULL || part->lookup != NULL || v->name != NULL) {
+      walk_part_t *parts =
+          realloc(q->parts, (q->parts_num + 1) * sizeof(*parts));
+      if (parts == NULL)
+        return -1;
+      q->parts = parts;
+      part = &parts[q->parts_num++];
+      *part = (walk_part_t){.lookup = v->name != NULL ? v : NULL};
+    }
+    if (tree_add(&part->tree, v) != 0)
+      return -1;
+    if (value_wildcards(v) > part->wildcards)
+      part->wildcards = value_wildcards(v);
+  }
+  return 0;
+}
+
+/* Converts a numeric leaf for a data source of ds_type. Returns -1 when the
+ * number cannot be represented: negative for COUNTER/ABSOLUTE, or a double
+ * that is not finite or out of range for an integer type. */
 static int value_convert(struct blob_attr *leaf, int ds_type, value_t *out) {
   if (!attr_is_number(leaf))
     return -1;
@@ -193,6 +476,67 @@ static int value_convert(struct blob_attr *leaf, int ds_type, value_t *out) {
   }
 }
 
+/* Replaces every character outside [A-Za-z0-9._-] with '_', so keys such as
+ * MAC addresses or interface names are safe in every output plugin. */
+static void name_sanitize(char *s) {
+  for (; *s != '\0'; s++)
+    if (!isalnum((unsigned char)*s) && *s != '.' && *s != '_' && *s != '-')
+      *s = '_';
+}
+
+/* Sets v's ready-made identifier parts from q's name and v's settings and
+ * path. Returns 0, or -1 when out of memory. */
+static int value_names_set(const ubus_query_t *q, ubus_value_t *v) {
+  const char *type_instance = v->type_instance;
+
+  if (type_instance == NULL) {
+    /* Default: the last step other than "*", unless it only repeats the
+     * type. */
+    const ubus_path_t *path = &v->steps;
+
+    type_instance = "";
+    for (size_t i = path->steps_num; i > 0; i--) {
+      const ubus_path_step_t *step = &path->steps[i - 1];
+      if (step->kind == UBUS_PATH_ANY)
+        continue;
+      if (strcmp(step->key, v->type) != 0)
+        type_instance = step->key;
+      break;
+    }
+  }
+  sfree(v->name_base);
+  sfree(v->name_type_instance);
+  v->name_base =
+      strdup(v->plugin_instance != NULL ? v->plugin_instance : q->name);
+  v->name_type_instance = strdup(type_instance);
+  if (v->name_base == NULL || v->name_type_instance == NULL)
+    return -1;
+  name_sanitize(v->name_base);
+  name_sanitize(v->name_type_instance);
+  return 0;
+}
+
+/* Fills plugin, plugin_instance, type and type_instance of vl for a value
+ * matched with the wildcard key (NULL without a wildcard). Sanitising works
+ * character by character, so only key needs it here. */
+static void value_identity(const ubus_value_t *v, const char *key,
+                           value_list_t *vl) {
+  sstrncpy(vl->plugin, "ubus", sizeof(vl->plugin));
+  if (key != NULL) {
+    size_t skip = strlen(v->name_base) + 1;
+    snprintf(vl->plugin_instance, sizeof(vl->plugin_instance), "%s-%s",
+             v->name_base, key);
+    size_t len = strlen(vl->plugin_instance);
+    name_sanitize(vl->plugin_instance + (skip < len ? skip : len));
+  } else {
+    sstrncpy(vl->plugin_instance, v->name_base, sizeof(vl->plugin_instance));
+  }
+  sstrncpy(vl->type, v->type, sizeof(vl->type));
+  sstrncpy(vl->type_instance, v->name_type_instance, sizeof(vl->type_instance));
+}
+
+/* Sets the message sent with every call of q from a JSON object. Returns -1
+ * if json is not valid JSON or not an object. */
 static int query_args_set(ubus_query_t *q, const char *json) {
   blob_buf_init(&q->args, 0);
   if (!blobmsg_add_json_from_string(&q->args, json)) {
@@ -202,9 +546,210 @@ static int query_args_set(ubus_query_t *q, const char *json) {
   return 0;
 }
 
+/* The key value_identity() gets for v with every "*" matching an empty key:
+ * NULL without wildcards, else n-1 dashes in buf. */
+static const char *placeholder_keys(const ubus_value_t *v, char *buf,
+                                    size_t size) {
+  size_t n = value_wildcards(v);
+
+  if (n == 0)
+    return NULL;
+  size_t dashes = n - 1 < size - 1 ? n - 1 : size - 1;
+  memset(buf, '-', dashes);
+  buf[dashes] = '\0';
+  return buf;
+}
+
+/* Returns -1 if two values of q would always dispatch under the same
+ * identifier. Wildcard values are compared with empty keys, one per "*"
+ * (joined: n-1 dashes): two of them with the same names collide on every
+ * key both match. */
+static int query_check_duplicates(const ubus_query_t *q) {
+  for (size_t i = 0; i < q->values_num; i++) {
+    value_list_t a = VALUE_LIST_INIT;
+    const ubus_value_t *va = &q->values[i];
+
+    if (va->name != NULL) {
+      for (size_t j = i + 1; j < q->values_num; j++) {
+        const ubus_value_t *vb = &q->values[j];
+        if (vb->name != NULL && strcmp(va->name, vb->name) == 0) {
+          ERROR("ubus plugin: query \"%s\": two <Value \"%s\"> lookups",
+                q->name, va->name);
+          return -1;
+        }
+      }
+      continue;
+    }
+
+    char keys_a[DATA_MAX_NAME_LEN];
+    value_identity(va, placeholder_keys(va, keys_a, sizeof(keys_a)), &a);
+    for (size_t j = i + 1; j < q->values_num; j++) {
+      value_list_t b = VALUE_LIST_INIT;
+      const ubus_value_t *vb = &q->values[j];
+
+      if (vb->name != NULL)
+        continue;
+      char keys_b[DATA_MAX_NAME_LEN];
+      value_identity(vb, placeholder_keys(vb, keys_b, sizeof(keys_b)), &b);
+      if (strcmp(a.plugin_instance, b.plugin_instance) == 0 &&
+          strcmp(a.type, b.type) == 0 &&
+          strcmp(a.type_instance, b.type_instance) == 0) {
+        ERROR("ubus plugin: query \"%s\": values \"%s\" and \"%s\" would both "
+              "be dispatched as %s/%s-%s; set TypeInstance or PluginInstance",
+              q->name, va->path, vb->path, a.plugin_instance, a.type,
+              a.type_instance);
+        return -1;
+      }
+    }
+  }
+  return 0;
+}
+
+/* Orders a lookup table by key ignoring case, then by position in the
+ * reply. */
+static int name_compare(const void *a, const void *b) {
+  const ubus_name_t *na = a, *nb = b;
+  int c = strcasecmp(na->key, nb->key);
+
+  if (c != 0)
+    return c;
+  return na->order < nb->order ? -1 : na->order > nb->order;
+}
+
+/* The name lookup value v maps key to (compared ignoring case, as MAC
+ * addresses come in either; the first in the reply when a key repeats), or
+ * NULL. The table is sorted by name_compare(). */
+static const char *lookup_name(const ubus_value_t *v, const char *key) {
+  size_t lo = 0, hi = v->names_num;
+
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    const ubus_name_t *n = &v->names[mid];
+    if (strcasecmp(n->key, key) < 0)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  if (lo < v->names_num) {
+    const ubus_name_t *n = &v->names[lo];
+    if (strcasecmp(n->key, key) == 0)
+      return n->name;
+  }
+  return NULL;
+}
+
+/* Joins the keys the "*" steps of v matched with "-", each replaced with
+ * the name its mark's lookup holds for it, if any. Returns NULL without a
+ * wildcard. */
+static const char *keys_join(const ubus_value_t *v, const char *const *keys,
+                             size_t keys_num, char *out, size_t size) {
+  size_t len = 0;
+
+  if (keys_num == 0)
+    return NULL;
+  out[0] = '\0';
+  for (size_t i = 0; i < keys_num && len < size; i++) {
+    const ubus_value_t *lookup = v->marks != NULL ? v->marks[i] : NULL;
+    const char *name = lookup != NULL ? lookup_name(lookup, keys[i]) : NULL;
+    int w = snprintf(out + len, size - len, "%s%s", i > 0 ? "-" : "",
+                     name != NULL ? name : keys[i]);
+    if (w < 0)
+      break;
+    len += (size_t)w;
+  }
+  return out;
+}
+
+static void dispatch_leaf(const ubus_query_t *q, const ubus_value_t *v,
+                          const char *const *keys, size_t keys_num,
+                          struct blob_attr *leaf, void *ctx) {
+  value_list_t vl = VALUE_LIST_INIT;
+  value_t value;
+  char joined[2 * DATA_MAX_NAME_LEN];
+
+  (void)ctx;
+  if (value_convert(leaf, v->ds_type, &value) != 0) {
+    DEBUG("ubus plugin: query \"%s\": \"%s\" does not fit type \"%s\"", q->name,
+          v->path, v->type);
+    return;
+  }
+  value_identity(v, keys_join(v, keys, keys_num, joined, sizeof(joined)), &vl);
+  vl.values = &value;
+  vl.values_len = 1;
+  vl.interval = q->interval;
+  plugin_dispatch_values(&vl);
+}
+
+/* Collects the strings a lookup value's path finds into a new table. */
+typedef struct {
+  ubus_name_t *names;
+  size_t num;
+  size_t size; /* allocated entries */
+} names_collect_t;
+
+static void collect_name(const ubus_query_t *q, const ubus_value_t *v,
+                         const char *const *keys, size_t keys_num,
+                         struct blob_attr *leaf, void *ctx) {
+  names_collect_t *c = ctx;
+  const char *name = blobmsg_get_string(leaf);
+  /* A lookup path has exactly one "*": its key is what marks look up. */
+  const char *key = keys_num == 1 ? keys[0] : NULL;
+
+  (void)q;
+  (void)v;
+  if (key == NULL || name == NULL || name[0] == '\0')
+    return;
+  if (c->num == c->size) {
+    size_t size = c->size > 0 ? 2 * c->size : 16;
+    ubus_name_t *names = realloc(c->names, size * sizeof(*names));
+    if (names == NULL)
+      return;
+    c->names = names;
+    c->size = size;
+  }
+  ubus_name_t *n = &c->names[c->num];
+  n->order = c->num;
+  n->key = strdup(key);
+  n->name = strdup(name);
+  if (n->key == NULL || n->name == NULL) {
+    sfree(n->key);
+    sfree(n->name);
+    return;
+  }
+  c->num++;
+}
+
+/* Dispatches every configured value found in a reply of q, and replaces the
+ * tables of its lookup values. */
+static void query_dispatch_reply(ubus_query_t *q, struct blob_attr *msg) {
+  if (q->parts == NULL && query_parts_build(q) != 0) {
+    query_parts_free(q);
+    return;
+  }
+  for (size_t i = 0; i < q->parts_num; i++) {
+    const walk_part_t *part = &q->parts[i];
+    ubus_value_t *v = part->lookup;
+
+    if (v == NULL) {
+      part_walk(q, part, msg, dispatch_leaf, NULL);
+      continue;
+    }
+    if (msg == NULL)
+      continue;
+    names_collect_t c = {0};
+    part_walk(q, part, msg, collect_name, &c);
+    if (c.num > 1)
+      qsort(c.names, c.num, sizeof(*c.names), name_compare);
+    names_free(v->names, v->names_num);
+    v->names = c.names;
+    v->names_num = c.num;
+  }
+}
+
 static void query_free(ubus_query_t *q) {
   if (q == NULL)
     return;
+  query_parts_free(q);
   for (size_t i = 0; i < q->values_num; i++)
     value_free(&q->values[i]);
   sfree(q->values);
@@ -216,11 +761,26 @@ static void query_free(ubus_query_t *q) {
   sfree(q);
 }
 
+/* Splits a mark "query.lookup" at its last dot (lookup names contain no
+ * dot). Returns false unless both parts are non-empty. */
+static bool mark_split(const char *mark, size_t *query_len,
+                       const char **lookup) {
+  const char *dot = strrchr(mark, '.');
+
+  if (dot == NULL || dot == mark || dot[1] == '\0')
+    return false;
+  *query_len = (size_t)(dot - mark);
+  *lookup = dot + 1;
+  return true;
+}
+
+/* Parses a <Value> block into a new value of q. Returns 0 or -1. */
 static int value_config(ubus_query_t *q, oconfig_item_t *ci) {
   ubus_value_t v = {0};
   int status = 0;
 
   if (ci->values_num > 0) {
+    /* <Value NAME>: a lookup. */
     status = cf_util_get_string(ci, &v.name);
     if (status != 0) {
       ERROR("ubus plugin: query \"%s\": a lookup <Value> takes one name, "
@@ -238,7 +798,7 @@ static int value_config(ubus_query_t *q, oconfig_item_t *ci) {
     oconfig_item_t *child = ci->children + i;
 
     if (strcasecmp("Path", child->key) == 0)
-      status = cf_util_get_string(child, &v.leaf);
+      status = cf_util_get_string(child, &v.path);
     else if (strcasecmp("Type", child->key) == 0)
       status = cf_util_get_string(child, &v.type);
     else if (strcasecmp("TypeInstance", child->key) == 0)
@@ -262,7 +822,7 @@ static int value_config(ubus_query_t *q, oconfig_item_t *ci) {
   }
   if (status == 0 && v.name == NULL && v.type == NULL) {
     ERROR("ubus plugin: query \"%s\": <Value> \"%s\" needs a Type", q->name,
-          v.leaf != NULL ? v.leaf : "");
+          v.path != NULL ? v.path : "");
     status = -1;
   }
 
@@ -283,7 +843,77 @@ static int value_config(ubus_query_t *q, oconfig_item_t *ci) {
   return 0;
 }
 
-/* An invalid query is dropped with an error; the others still run. */
+/* Makes v's whole path from q's Path (if any; parsed into root) and v's own
+ * Path, parses it and checks what depends on it. Returns 0 or -1. */
+static int value_build(const ubus_query_t *q, const ubus_path_t *root,
+                       ubus_value_t *v) {
+  char err[128];
+  int status = 0;
+
+  if (q->root == NULL) {
+    if (v->path == NULL) {
+      ERROR("ubus plugin: query \"%s\": <Value> needs a Path", q->name);
+      return -1;
+    }
+    if (ubus_path_parse(&v->steps, v->path, err, sizeof(err)) != 0) {
+      ERROR("ubus plugin: query \"%s\": invalid Path \"%s\": %s", q->name,
+            v->path, err);
+      return -1;
+    }
+  } else {
+    ubus_path_t leaf = {0};
+    char *whole;
+
+    if (v->path != NULL &&
+        ubus_path_parse_leaf(&leaf, v->path, err, sizeof(err)) != 0) {
+      ERROR("ubus plugin: query \"%s\": invalid Path \"%s\" (below the "
+            "query's Path \"%s\"): %s",
+            q->name, v->path, q->root, err);
+      return -1;
+    }
+    if (v->path == NULL)
+      whole = strdup(q->root);
+    else if (v->path[0] == '[')
+      whole = ssnprintf_alloc("%s%s", q->root, v->path);
+    else
+      whole = ssnprintf_alloc("%s.%s", q->root, v->path);
+    status = whole != NULL ? ubus_path_concat(&v->steps, root, &leaf) : -1;
+    ubus_path_free(&leaf);
+    sfree(v->path);
+    v->path = whole;
+    if (status != 0) {
+      ERROR("ubus plugin: out of memory");
+      return -1;
+    }
+  }
+
+  const ubus_path_t *path = &v->steps;
+  bool marked = false;
+  for (size_t i = 0; i < path->steps_num; i++) {
+    const ubus_path_step_t *step = &path->steps[i];
+    marked = marked || step->map != NULL;
+  }
+  if (v->name != NULL && path->wildcards != 1) {
+    ERROR("ubus plugin: query \"%s\": <Value \"%s\">: the Path \"%s\" needs "
+          "exactly one \"*\", for the keys to look up",
+          q->name, v->name, v->path);
+    return -1;
+  }
+  if (v->name != NULL && marked) {
+    ERROR("ubus plugin: query \"%s\": <Value \"%s\">: a lookup Path cannot "
+          "hold marks",
+          q->name, v->name);
+    return -1;
+  }
+  if (v->name == NULL && value_names_set(q, v) != 0) {
+    ERROR("ubus plugin: out of memory");
+    return -1;
+  }
+  return 0;
+}
+
+/* Parses a <Query> block and adds it to queries. An invalid query is
+ * dropped with an error; the other queries still run. */
 static int query_config(oconfig_item_t *ci) {
   ubus_query_t *q = calloc(1, sizeof(*q));
   int status = 0;
@@ -340,24 +970,19 @@ static int query_config(oconfig_item_t *ci) {
     ERROR("ubus plugin: query \"%s\" needs at least one <Value>", q->name);
     status = -1;
   }
-  for (size_t i = 0; i < q->values_num && status == 0; i++) {
-    const ubus_value_t *v = &q->values[i];
-    if (q->root == NULL && v->leaf == NULL) {
-      ERROR("ubus plugin: query \"%s\": <Value> needs a Path", q->name);
-      status = -1;
-    }
+  char err[128];
+  ubus_path_t root = {0};
+  if (status == 0 && q->root != NULL &&
+      ubus_path_parse(&root, q->root, err, sizeof(err)) != 0) {
+    ERROR("ubus plugin: query \"%s\": invalid Path \"%s\": %s", q->name,
+          q->root, err);
+    status = -1;
   }
-  for (size_t i = 0; i < q->values_num && status == 0; i++) {
-    const ubus_value_t *a = &q->values[i];
-    for (size_t j = i + 1; j < q->values_num && a->name != NULL; j++) {
-      const ubus_value_t *b = &q->values[j];
-      if (b->name != NULL && strcmp(a->name, b->name) == 0) {
-        ERROR("ubus plugin: query \"%s\": two <Value \"%s\"> lookups", q->name,
-              a->name);
-        status = -1;
-      }
-    }
-  }
+  for (size_t i = 0; i < q->values_num && status == 0; i++)
+    status = value_build(q, &root, &q->values[i]);
+  ubus_path_free(&root);
+  if (status == 0)
+    status = query_check_duplicates(q);
   for (size_t i = 0; i < queries_num && status == 0; i++) {
     if (strcmp(queries[i]->name, q->name) == 0) {
       ERROR("ubus plugin: query \"%s\" is defined twice", q->name);
@@ -407,13 +1032,70 @@ static int ubus_plugin_config(oconfig_item_t *ci) {
   return conf_failed ? -1 : 0;
 }
 
-/* What needs the type database and global interval, unknown at config. */
+/* The lookup value a mark "query.lookup" refers to, or NULL. */
+static const ubus_value_t *mark_resolve(const char *mark) {
+  size_t query_len;
+  const char *lookup;
+
+  if (!mark_split(mark, &query_len, &lookup))
+    return NULL;
+  for (size_t i = 0; i < queries_num; i++) {
+    const ubus_query_t *q = queries[i];
+    if (strlen(q->name) != query_len || strncmp(q->name, mark, query_len) != 0)
+      continue;
+    for (size_t j = 0; j < q->values_num; j++) {
+      const ubus_value_t *v = &q->values[j];
+      if (v->name != NULL && strcmp(v->name, lookup) == 0)
+        return v;
+    }
+  }
+  return NULL;
+}
+
+/* Resolves the marks of v's path into v->marks. Returns 0 or -1. */
+static int value_marks_resolve(const ubus_query_t *q, ubus_value_t *v) {
+  const ubus_path_t *path = &v->steps;
+  size_t w = 0;
+
+  for (size_t i = 0; i < path->steps_num; i++) {
+    const ubus_path_step_t *step = &path->steps[i];
+
+    if (step->kind != UBUS_PATH_ANY)
+      continue;
+    if (step->map != NULL) {
+      if (v->marks == NULL)
+        v->marks = calloc(path->wildcards, sizeof(*v->marks));
+      if (v->marks == NULL) {
+        ERROR("ubus plugin: calloc failed");
+        return -1;
+      }
+      v->marks[w] = mark_resolve(step->map);
+      if (v->marks[w] == NULL) {
+        size_t query_len = 0;
+        const char *lookup = "";
+        mark_split(step->map, &query_len, &lookup);
+        ERROR("ubus plugin: query \"%s\": mark {%s}: no query \"%.*s\" "
+              "with a lookup <Value %s>",
+              q->name, step->map, (int)query_len, step->map, lookup);
+        return -1;
+      }
+    }
+    w++;
+  }
+  return 0;
+}
+
+/* Checks what needs collectd's type database, the global interval and the
+ * other queries, which the config callback cannot see yet. Returns 0 or
+ * -1. */
 static int query_init(ubus_query_t *q) {
   for (size_t i = 0; i < q->values_num; i++) {
     ubus_value_t *v = &q->values[i];
 
     if (v->name != NULL)
       continue;
+    if (value_marks_resolve(q, v) != 0)
+      return -1;
     const data_set_t *ds = plugin_get_ds(v->type);
 
     if (ds == NULL) {
@@ -429,6 +1111,10 @@ static int query_init(ubus_query_t *q) {
     v->ds_type = ds->ds->type;
   }
 
+  if (query_parts_build(q) != 0) {
+    ERROR("ubus plugin: out of memory");
+    return -1;
+  }
   if (q->interval == 0)
     q->interval = plugin_get_interval();
   if (MS_TO_CDTIME_T(conf_timeout_ms) >= q->interval) {
@@ -440,6 +1126,8 @@ static int query_init(ubus_query_t *q) {
   return 0;
 }
 
+/* Whether a and b ask the same call: same Object, Method, Args and
+ * interval (after init). */
 static bool query_same_call(const ubus_query_t *a, const ubus_query_t *b) {
   const struct blob_buf *aa = &a->args, *ba = &b->args;
   size_t len = blob_raw_len(aa->head);
@@ -453,65 +1141,13 @@ static void call_free(ubus_call_t *c) {
   if (c == NULL)
     return;
   sfree(c->queries);
+  sfree(c->label);
   sfree(c);
 }
 
-static void read_free(ubus_read_t *r) {
-  if (r == NULL)
-    return;
-  sfree(r->calls);
-  sfree(r->sent);
-  sfree(r->slots);
-  blob_buf_free(&r->msg);
-  sfree(r);
-}
-
-/* Leaves out dropped queries; keeps the old label if none is left. */
-static void call_label_build(ubus_call_t *c) {
-  char names[sizeof(c->label) - sizeof("queries ")] = "";
-  size_t n = 0;
-
-  for (size_t i = 0; i < c->queries_num; i++) {
-    const ubus_query_t *q = c->queries[i];
-    size_t len = strlen(names);
-    if (!q->invalid)
-      snprintf(names + len, sizeof(names) - len, "%s\"%s\"",
-               n++ > 0 ? ", " : "", q->name);
-  }
-  if (n > 0)
-    snprintf(c->label, sizeof(c->label), "%s %s", plural(n, "query", "queries"),
-             names);
-}
-
-static int reads_add(ubus_call_t *c) {
-  cdtime_t interval = c->queries[0]->interval;
-  ubus_read_t *r = NULL;
-
-  for (size_t i = 0; i < reads_num && r == NULL; i++)
-    if (reads[i]->interval == interval)
-      r = reads[i];
-  if (r == NULL) {
-    ubus_read_t **list = realloc(reads, (reads_num + 1) * sizeof(*list));
-    if (list == NULL)
-      return -1;
-    reads = list;
-    r = calloc(1, sizeof(*r));
-    if (r == NULL)
-      return -1;
-    r->interval = interval;
-    reads[reads_num++] = r;
-  }
-  ubus_call_t **cs = realloc(r->calls, (r->calls_num + 1) * sizeof(*cs));
-  if (cs == NULL)
-    return -1;
-  r->calls = cs;
-  r->calls[r->calls_num++] = c;
-  return 0;
-}
-
+/* Adds q to the call asking the same, or to a new one. Returns 0 or -1. */
 static int calls_add(ubus_query_t *q) {
   ubus_call_t *c = NULL;
-  bool added = false;
 
   for (size_t i = 0; i < calls_num && c == NULL; i++)
     if (query_same_call(calls[i]->queries[0], q))
@@ -526,344 +1162,209 @@ static int calls_add(ubus_query_t *q) {
       return -1;
     C_COMPLAIN_INIT(&c->complaint);
     calls[calls_num++] = c;
-    added = true;
   }
   ubus_query_t **qs = realloc(c->queries, (c->queries_num + 1) * sizeof(*qs));
   if (qs == NULL)
     return -1;
   c->queries = qs;
   c->queries[c->queries_num++] = q;
-  call_label_build(c);
-  return added ? reads_add(c) : 0;
-}
 
-static void request_path(struct blob_buf *b, const ubus_query_t *q,
-                         const ubus_value_t *v) {
-  void *t = blobmsg_open_table(b, NULL);
-  if (q->root != NULL)
-    blobmsg_add_string(b, "root", q->root);
-  if (v->leaf != NULL)
-    blobmsg_add_string(b, "path", v->leaf);
-  if (v->name != NULL) {
-    char *lookup = ssnprintf_alloc("%s.%s", q->name, v->name);
-    blobmsg_add_string(b, "lookup", lookup != NULL ? lookup : "");
-    sfree(lookup);
-  } else {
-    blobmsg_add_string(
-        b, "base", v->plugin_instance != NULL ? v->plugin_instance : q->name);
-    blobmsg_add_string(b, "type", v->type);
-    if (v->type_instance != NULL)
-      blobmsg_add_string(b, "ti", v->type_instance);
-  }
-  blobmsg_close_table(b, t);
-}
-
-static void request_lookups(struct blob_buf *b) {
-  void *a = blobmsg_open_array(b, "lookups");
-  for (size_t i = 0; i < queries_num; i++) {
-    const ubus_query_t *q = queries[i];
-    for (size_t j = 0; j < q->values_num; j++) {
-      const ubus_value_t *v = &q->values[j];
-      if (v->name == NULL)
-        continue;
-      char *lookup = ssnprintf_alloc("%s.%s", q->name, v->name);
-      blobmsg_add_string(b, NULL, lookup != NULL ? lookup : "");
-      sfree(lookup);
-    }
-  }
-  blobmsg_close_array(b, a);
-}
-
-static size_t call_paths(const ubus_call_t *c) {
-  size_t n = 0;
-  for (size_t i = 0; i < c->queries_num; i++)
-    n += c->queries[i]->invalid ? 0 : c->queries[i]->values_num;
-  return n;
-}
-
-static void request_call(ubus_read_t *r, ubus_call_t *c) {
-  const ubus_query_t *first = c->queries[0];
-  const struct blob_buf *call_args = &first->args;
-  struct blob_attr *attr;
-  size_t rem;
-
-  void *t = blobmsg_open_table(&r->msg, NULL);
-  blobmsg_add_string(&r->msg, "object", first->object);
-  blobmsg_add_string(&r->msg, "method", first->method);
-  void *args = blobmsg_open_table(&r->msg, "args");
-  blob_for_each_attr(attr, call_args->head, rem) {
-    blob_put_raw(&r->msg, attr, (unsigned int)blob_pad_len(attr));
-  }
-  blobmsg_close_table(&r->msg, args);
-  void *a = blobmsg_open_array(&r->msg, "paths");
-  for (size_t i = 0; i < c->queries_num; i++) {
-    ubus_query_t *q = c->queries[i];
-    for (size_t j = 0; j < q->values_num && !q->invalid; j++) {
-      request_path(&r->msg, q, &q->values[j]);
-      r->slots[r->slots_num++] = (ubus_slot_t){q, &q->values[j]};
-    }
-  }
-  blobmsg_close_array(&r->msg, a);
-  blobmsg_close_table(&r->msg, t);
-}
-
-static int read_request_build(ubus_read_t *r) {
-  size_t paths = 0;
-
-  for (size_t i = 0; i < r->calls_num; i++) {
-    call_label_build(r->calls[i]);
-    paths += call_paths(r->calls[i]);
-  }
-  sfree(r->slots);
-  sfree(r->sent);
-  r->slots_num = r->sent_num = 0;
-  if (paths == 0)
-    return 0;
-  r->slots = calloc(paths, sizeof(*r->slots));
-  r->sent = calloc(r->calls_num, sizeof(*r->sent));
-  if (r->slots == NULL || r->sent == NULL)
+  /* label: 'query "a"', then 'queries "a", "b"'. */
+  char *label =
+      c->queries_num == 1
+          ? ssnprintf_alloc("query \"%s\"", q->name)
+          : ssnprintf_alloc(
+                "%s%s, \"%s\"", c->queries_num == 2 ? "queries" : "",
+                c->queries_num == 2 ? c->label + 5 : c->label, q->name);
+  if (label == NULL)
     return -1;
-
-  blob_buf_init(&r->msg, 0);
-  void *a = blobmsg_open_array(&r->msg, "calls");
-  for (size_t i = 0; i < r->calls_num; i++) {
-    ubus_call_t *c = r->calls[i];
-    if (call_paths(c) == 0)
-      continue;
-    request_call(r, c);
-    r->sent[r->sent_num++] = c;
-  }
-  blobmsg_close_array(&r->msg, a);
-  request_lookups(&r->msg);
-  /* rpcd answers within it; replies after it go to the next read. */
-  blobmsg_add_u32(&r->msg, "wait", (uint32_t)conf_timeout_ms);
+  sfree(c->label);
+  c->label = label;
   return 0;
 }
 
-static bool entry_fields(struct blob_attr *entry, struct blob_attr **field,
-                         size_t n) {
-  struct blob_attr *attr;
-  size_t rem, i = 0;
-
-  if (!blobmsg_check_attr(entry, ATTR_IN_ARRAY) ||
-      blobmsg_type(entry) != BLOBMSG_TYPE_ARRAY)
-    return false;
-  blobmsg_for_each_attr(attr, entry, rem) {
-    /* Unnamed array elements; a string must end inside its attribute. */
-    if (!blobmsg_check_attr(attr, ATTR_IN_ARRAY) || i == n)
-      return false;
-    field[i++] = attr;
-  }
-  return i == n;
-}
-
-static const ubus_slot_t *entry_slot(const ubus_read_t *r,
-                                     struct blob_attr *index) {
-  if (!attr_is_number(index))
-    return NULL;
-  int64_t i = blobmsg_cast_s64(index);
-  return i >= 0 && (uint64_t)i < r->slots_num ? &r->slots[i] : NULL;
-}
-
-/* [ index, plugin_instance, type_instance, number ] */
-static void read_value(const ubus_read_t *r, struct blob_attr *entry) {
-  struct blob_attr *field[4];
-
-  if (!entry_fields(entry, field, 4) ||
-      blobmsg_type(field[1]) != BLOBMSG_TYPE_STRING ||
-      blobmsg_type(field[2]) != BLOBMSG_TYPE_STRING)
-    return;
-  const ubus_slot_t *slot = entry_slot(r, field[0]);
-  if (slot == NULL || slot->value->name != NULL)
-    return;
-  const ubus_value_t *v = slot->value;
-
-  value_list_t vl = VALUE_LIST_INIT;
-  value_t value;
-  if (value_convert(field[3], v->ds_type, &value) != 0)
-    return;
-  sstrncpy(vl.plugin, "ubus", sizeof(vl.plugin));
-  sstrncpy(vl.plugin_instance, blobmsg_get_string(field[1]),
-           sizeof(vl.plugin_instance));
-  sstrncpy(vl.type, v->type, sizeof(vl.type));
-  sstrncpy(vl.type_instance, blobmsg_get_string(field[2]),
-           sizeof(vl.type_instance));
-  vl.values = &value;
-  vl.values_len = 1;
-  vl.interval = r->interval;
-  plugin_dispatch_values(&vl);
-}
-
-/* [ index, message ]: drops that query. */
-static void read_error(ubus_read_t *r, struct blob_attr *entry) {
-  struct blob_attr *field[2];
-
-  if (!entry_fields(entry, field, 2) ||
-      blobmsg_type(field[1]) != BLOBMSG_TYPE_STRING)
-    return;
-  const ubus_slot_t *slot = entry_slot(r, field[0]);
-  if (slot == NULL || slot->query->invalid)
-    return;
-  ERROR("ubus plugin: query \"%s\": %s", slot->query->name,
-        blobmsg_get_string(field[1]));
-  ERROR("ubus plugin: query \"%s\" ignored", slot->query->name);
-  slot->query->invalid = true;
-  r->dropped = true;
-}
-
-/* [ status, late ] of call k. */
-static void read_call(ubus_read_t *r, size_t k, struct blob_attr *entry) {
-  struct blob_attr *field[2];
-
-  if (k >= r->sent_num || !entry_fields(entry, field, 2) ||
-      !attr_is_number(field[0]) || blobmsg_type(field[1]) != BLOBMSG_TYPE_BOOL)
-    return;
-  int64_t status = blobmsg_cast_s64(field[0]);
-  r->sent[k]->status = status >= 0 && status <= INT_MAX
-                           ? (int)status
-                           : UBUS_STATUS_UNKNOWN_ERROR;
-  r->sent[k]->late = blobmsg_get_bool(field[1]);
-}
-
-static void read_reply(struct ubus_request *req, int type,
-                       struct blob_attr *msg) {
-  ubus_read_t *r = req->priv;
-  struct blob_attr *attr, *entry;
-  size_t rem, rem2;
+static void query_reply(struct ubus_request *req, int type,
+                        struct blob_attr *msg) {
+  ubus_call_t *c = req->priv;
 
   (void)type;
-  if (msg == NULL)
-    return;
-  blob_for_each_attr(attr, msg, rem) {
-    if (!blobmsg_check_attr(attr, ATTR_NAMED) ||
-        blobmsg_type(attr) != BLOBMSG_TYPE_ARRAY)
-      continue;
-    const char *name = blobmsg_name(attr);
-    size_t k = 0;
-    blobmsg_for_each_attr(entry, attr, rem2) {
-      if (strcmp(name, "values") == 0)
-        read_value(r, entry);
-      else if (strcmp(name, "errors") == 0)
-        read_error(r, entry);
-      else if (strcmp(name, "calls") == 0)
-        read_call(r, k++, entry);
-    }
-  }
+  for (size_t i = 0; i < c->queries_num; i++)
+    query_dispatch_reply(c->queries[i], msg);
 }
 
-/* A send to a dead ubusd returns UBUS_STATUS_INVALID_ARGUMENT but marks
- * the socket eof. Must hold ubus_lock. */
+/* Whether libubus saw the socket close. A send to a dead ubusd returns
+ * UBUS_STATUS_INVALID_ARGUMENT but marks the socket eof. Must hold
+ * ubus_lock. */
 static bool connection_lost(void) {
   const struct uloop_fd *sock = &ubus_ctx->sock;
   return sock->eof;
 }
 
-/* Must hold ubus_lock. */
-static int read_lookup(ubus_read_t *r) {
+/* Looks up c's object id on the current connection. Must hold ubus_lock. */
+static int call_lookup(ubus_call_t *c) {
+  const ubus_query_t *q = c->queries[0];
   uint32_t id;
-  int status = ubus_lookup_id(ubus_ctx, RPC_OBJECT, &id);
+  int status = ubus_lookup_id(ubus_ctx, q->object, &id);
 
   if (status == 0) {
-    r->object_id = id;
-    r->object_conn = ubus_conn;
+    c->object_id = id;
+    c->object_conn = ubus_conn;
   }
-  return status == UBUS_STATUS_NOT_FOUND ? CALL_NO_RPCD : status;
+  return status;
 }
 
-/* Must hold ubus_lock. Returns 0, UBUS_STATUS_* or CALL_NO_RPCD. rpcd's
- * id is kept, as ubus_lookup_id() has no timeout, and looked up again on
- * "Not found" (rpcd restarted) and after a reconnect. */
-static int read_once(ubus_read_t *r) {
+/* libubus completion callback of a call: the reply's data, if any, was
+ * already dispatched by query_reply(). */
+static void call_complete(struct ubus_request *req, int status) {
+  ubus_call_t *c = req->priv;
+  c->in_flight = false;
+  c->last_status = status;
+}
+
+/* Drops c's call in flight, so its request is off libubus's list before the
+ * request is reused, the connection is renewed or the context is freed. A
+ * reply that still comes is ignored. Must hold ubus_lock. */
+static void call_drop(ubus_call_t *c) {
+  if (c->in_flight && ubus_ctx != NULL)
+    ubus_abort_request(ubus_ctx, &c->req);
+  c->in_flight = false;
+}
+
+static void calls_drop_all(void) {
+  for (size_t i = 0; i < calls_num; i++)
+    call_drop(calls[i]);
+}
+
+/* Handles what ubusd has sent, waiting up to timeout_ms for something to
+ * arrive: replies to calls in flight, of any call, are dispatched here.
+ * On a closed socket libubus completes every call in flight. Must hold
+ * ubus_lock. */
+static void ubus_receive(int timeout_ms) {
+  struct uloop_fd *sock = &ubus_ctx->sock;
+  struct pollfd pfd = {.fd = sock->fd, .events = POLLIN};
+
+  if (poll(&pfd, 1, timeout_ms) > 0)
+    ubus_handle_event(ubus_ctx);
+}
+
+/* Sends c without waiting for the reply. Must hold ubus_lock. */
+static int call_send(ubus_call_t *c) {
+  ubus_query_t *q = c->queries[0];
+  struct blob_buf *args = &q->args;
+  struct ubus_request *req = &c->req;
+  int status =
+      ubus_invoke_async(ubus_ctx, c->object_id, q->method, args->head, req);
+  if (status != 0)
+    return status;
+  req->data_cb = query_reply;
+  req->complete_cb = call_complete;
+  req->priv = c;
+  c->in_flight = true;
+  c->sent = cdtime();
+  ubus_complete_request_async(ubus_ctx, req);
+  return 0;
+}
+
+/* Waits up to conf_timeout_ms for c to complete. Returns its status, or
+ * CALL_IN_FLIGHT if it has not answered yet. Must hold ubus_lock. */
+static int call_wait(ubus_call_t *c) {
+  cdtime_t end = cdtime() + MS_TO_CDTIME_T((uint64_t)conf_timeout_ms);
+
+  while (c->in_flight && !connection_lost()) {
+    cdtime_t now = cdtime();
+    if (now >= end)
+      break;
+    ubus_receive((int)CDTIME_T_TO_MS(end - now) + 1);
+  }
+  return c->in_flight ? CALL_IN_FLIGHT : c->last_status;
+}
+
+/* Reads once for c. Must hold ubus_lock. Returns 0, UBUS_STATUS_* (with
+ * UBUS_STATUS_CONNECTION_FAILED whenever the connection is gone), or
+ * CALL_IN_FLIGHT when the call is still waiting for its reply.
+ *
+ * At most one call is in flight. A read first handles replies that arrived
+ * since the last read (dispatching their values now, as the newest), then
+ * sends nothing while c is still in flight; otherwise it sends the next
+ * call and waits up to Timeout. A call that does not answer in time stays
+ * in flight, so a service slower than the interval gets one call per reply
+ * rather than one per interval.
+ *
+ * The object id is looked up once and kept: ubus_lookup_id() has no
+ * timeout. It is looked up again when the object is gone (it may have
+ * restarted under a new id) and after a reconnect. */
+static int call_read(ubus_call_t *c) {
   if (ubus_ctx == NULL) {
     ubus_ctx = ubus_connect(conf_socket);
     if (ubus_ctx == NULL)
       return UBUS_STATUS_CONNECTION_FAILED;
     ubus_conn++;
-    connected_log();
   }
 
+  ubus_receive(0);
+  if (connection_lost())
+    return UBUS_STATUS_CONNECTION_FAILED;
+  if (c->in_flight) {
+    if (cdtime() - c->sent < IN_FLIGHT_MAX)
+      return CALL_IN_FLIGHT;
+    call_drop(c);
+  }
+
+  bool looked_up = false;
   int status = 0;
   for (int attempt = 0; attempt < 2; attempt++) {
-    bool looked_up = r->object_conn != ubus_conn;
-    if (looked_up)
-      status = read_lookup(r);
-    /* A call missing from the reply (rpcd from another version). */
-    for (size_t i = 0; i < r->sent_num; i++) {
-      r->sent[i]->status = UBUS_STATUS_NO_DATA;
-      r->sent[i]->late = false;
+    if (c->object_conn != ubus_conn) {
+      status = call_lookup(c);
+      looked_up = true;
     }
-    struct blob_buf *msg = &r->msg;
     if (status == 0)
-      status = ubus_invoke(ubus_ctx, r->object_id, "read", msg->head,
-                           read_reply, r, conf_timeout_ms);
-    /* A cached id of an rpcd that restarted: look it up and call again. */
+      status = call_send(c);
+    if (status == 0)
+      status = call_wait(c);
+    /* A cached id of an object that restarted: look it up and call again. */
     if (status != UBUS_STATUS_NOT_FOUND || looked_up || connection_lost())
       break;
-    r->object_conn = 0;
+    c->object_conn = 0;
   }
   return connection_lost() ? UBUS_STATUS_CONNECTION_FAILED : status;
 }
 
-static void call_log(ubus_call_t *c, int status) {
+static int ubus_plugin_read(user_data_t *ud) {
+  ubus_call_t *c = ud->data;
   const ubus_query_t *q = c->queries[0];
+  cdtime_t waited = 0;
+  int status;
 
-  /* A late reply: the object is still slow. */
-  if (status == 0 && c->late)
-    return;
+  pthread_mutex_lock(&ubus_lock);
+  status = call_read(c);
+  /* ubusd restarted or went away: libubus does not reconnect by itself
+   * outside uloop. Drop the calls in flight, reconnect once and retry once
+   * per interval. */
+  if (status == UBUS_STATUS_CONNECTION_FAILED && ubus_ctx != NULL) {
+    calls_drop_all();
+    if (ubus_reconnect(ubus_ctx, conf_socket) == 0) {
+      ubus_conn++;
+      status = call_read(c);
+    }
+  }
+  if (status == CALL_IN_FLIGHT)
+    waited = cdtime() - c->sent;
+  pthread_mutex_unlock(&ubus_lock);
+
   if (status == 0)
     c_release(LOG_INFO, &c->complaint, "ubus plugin: %s recovered", c->label);
-  else if (status == CALL_NO_RPCD)
+  else if (status == CALL_IN_FLIGHT)
     c_complain_once(LOG_WARNING, &c->complaint,
-                    "ubus plugin: %s: rpcd object " RPC_OBJECT " not found: "
-                    "is collectd-mod-ubus's rpcd script installed and rpcd "
-                    "restarted?",
-                    c->label);
-  else if (status == UBUS_STATUS_TIMEOUT)
-    c_complain_once(LOG_WARNING, &c->complaint,
-                    "ubus plugin: %s: still waiting for the reply of %s %s; "
-                    "not calling again until it answers",
-                    c->label, q->object, q->method);
+                    "ubus plugin: %s: still waiting for the reply to the call "
+                    "of %s %s made %.1f s ago; not calling again until it "
+                    "answers",
+                    c->label, q->object, q->method, CDTIME_T_TO_DOUBLE(waited));
   else
     c_complain_once(LOG_WARNING, &c->complaint,
                     "ubus plugin: %s: calling %s %s failed: %s", c->label,
                     q->object, q->method, ubus_strerror(status));
-}
-
-static void queries_left_check(void) {
-  for (size_t i = 0; i < queries_num; i++)
-    if (!queries[i]->invalid)
-      return;
-  WARNING("ubus plugin: no valid <Query> configured");
-}
-
-static int ubus_plugin_read(user_data_t *ud) {
-  ubus_read_t *r = ud->data;
-  int status;
-
-  pthread_mutex_lock(&ubus_lock);
-  if (r->sent_num == 0) {
-    pthread_mutex_unlock(&ubus_lock);
-    return 0;
-  }
-  status = read_once(r);
-  /* libubus does not reconnect outside uloop: once per interval. */
-  if (status == UBUS_STATUS_CONNECTION_FAILED && ubus_ctx != NULL) {
-    if (ubus_reconnect(ubus_ctx, conf_socket) == 0) {
-      ubus_conn++;
-      status = read_once(r);
-    }
-  }
-  for (size_t i = 0; i < r->sent_num; i++)
-    call_log(r->sent[i], status != 0 ? status : r->sent[i]->status);
-  if (r->dropped) {
-    r->dropped = false;
-    if (read_request_build(r) != 0)
-      ERROR("ubus plugin: out of memory");
-    queries_left_check();
-  }
-  pthread_mutex_unlock(&ubus_lock);
-  /* Always 0: collectd suspends a failing read callback for growing
-   * periods, delaying recovery. */
+  /* Always 0: a failing read callback is suspended by collectd for growing
+   * periods, which would delay recovery after ubusd or the object return. */
   return 0;
 }
 
@@ -876,7 +1377,6 @@ static int ubus_plugin_init(void) {
 
     if (query_init(q) != 0) {
       ERROR("ubus plugin: query \"%s\" ignored", q->name);
-      q->invalid = true;
       continue;
     }
     if (calls_add(q) != 0) {
@@ -885,46 +1385,28 @@ static int ubus_plugin_init(void) {
     }
   }
   if (calls_num == 0) {
-    queries_left_check();
+    WARNING("ubus plugin: no valid <Query> configured");
     return 0;
   }
 
-  size_t valid = 0;
-  for (size_t i = 0; i < queries_num; i++)
-    valid += queries[i]->invalid ? 0 : 1;
-  INFO("ubus plugin: started: %zu %s in %zu %s, read through rpcd's " RPC_OBJECT
-       " in %zu %s (one per interval)",
-       valid, plural(valid, "query", "queries"), calls_num,
-       plural(calls_num, "call", "calls"), reads_num,
-       plural(reads_num, "request", "requests"));
-
   for (size_t i = 0; i < calls_num; i++) {
-    const ubus_call_t *c = calls[i];
+    ubus_call_t *c = calls[i];
     const ubus_query_t *q = c->queries[0];
+    char name[DATA_MAX_NAME_LEN];
+
     if (c->queries_num > 1)
       INFO("ubus plugin: %s share one call of %s %s", c->label, q->object,
            q->method);
-  }
-  for (size_t i = 0; i < reads_num; i++) {
-    ubus_read_t *r = reads[i];
-    char name[DATA_MAX_NAME_LEN];
-
-    if (read_request_build(r) != 0) {
-      ERROR("ubus plugin: out of memory");
-      return -1;
-    }
-    snprintf(name, sizeof(name), "ubus-%s", r->calls[0]->queries[0]->name);
-    plugin_register_complex_read("ubus", name, ubus_plugin_read, r->interval,
-                                 &(user_data_t){.data = r});
+    snprintf(name, sizeof(name), "ubus-%s", q->name);
+    plugin_register_complex_read("ubus", name, ubus_plugin_read, q->interval,
+                                 &(user_data_t){.data = c});
   }
 
   pthread_mutex_lock(&ubus_lock);
   ubus_ctx = ubus_connect(conf_socket);
   bool connected = ubus_ctx != NULL;
-  if (connected) {
+  if (connected)
     ubus_conn++;
-    connected_log();
-  }
   pthread_mutex_unlock(&ubus_lock);
   if (!connected)
     WARNING("ubus plugin: cannot connect to ubus%s%s; retrying on every read",
@@ -935,15 +1417,12 @@ static int ubus_plugin_init(void) {
 
 static int ubus_plugin_shutdown(void) {
   pthread_mutex_lock(&ubus_lock);
+  calls_drop_all();
   if (ubus_ctx != NULL)
     ubus_free(ubus_ctx);
   ubus_ctx = NULL;
   pthread_mutex_unlock(&ubus_lock);
 
-  for (size_t i = 0; i < reads_num; i++)
-    read_free(reads[i]);
-  sfree(reads);
-  reads_num = 0;
   for (size_t i = 0; i < calls_num; i++)
     call_free(calls[i]);
   sfree(calls);

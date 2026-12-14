@@ -66,14 +66,10 @@ wait_for() {
 	return 1
 }
 
-# start_ubusd: ubusd, and rpcd with collectd.ubus as on a router (a new one
-# each time, like procd after a ubusd restart).
 start_ubusd() {
 	rm -f "$dir/ubus.sock"
 	start ubusd "$host/sbin/ubusd" -s "$dir/ubus.sock"
 	wait_for 5 '[ -S "$dir/ubus.sock" ]' || fail "ubusd did not start"
-	stop rpcd
-	[ -n "${NO_RPCD:-}" ] || start_rpcd
 }
 
 start_object() { # NAME OBJECT REPLY_JSON
@@ -81,18 +77,6 @@ start_object() { # NAME OBJECT REPLY_JSON
 	start "$1" "$fake" "$dir/ubus.sock" "$object" "$3"
 	wait_for 5 '"$host/bin/ubus" -s "$dir/ubus.sock" list "$object" >/dev/null 2>&1' ||
 		fail "object $object did not appear"
-}
-
-# start_rpcd: rpcd with collectd-mod-ubus's script and module, installed
-# where the host rpcd and ucode look for them.
-start_rpcd() {
-	mkdir -p "$host/share/rpcd/ucode" "$host/share/ucode/collectd"
-	cp "$repo/ucode/rpcd/collectd-ubus" "$host/share/rpcd/ucode/collectd-ubus"
-	cp "$repo/ucode/collectd/ubus.uc" "$host/share/ucode/collectd/ubus.uc"
-	chmod 644 "$host/share/rpcd/ucode/collectd-ubus" "$host/share/ucode/collectd/ubus.uc"
-	UBUS_SOCKET="$dir/ubus.sock" start rpcd "$host/sbin/rpcd" -s "$dir/ubus.sock"
-	wait_for 5 '"$host/bin/ubus" -s "$dir/ubus.sock" list collectd.ubus >/dev/null 2>&1' ||
-		fail "rpcd object collectd.ubus did not appear: $(cat "$dir/rpcd.out")"
 }
 
 # write_conf BODY: a collectd config with the ubus block BODY.
@@ -175,10 +159,6 @@ case_basic() {
 	[ "$(csv_last test gauge-free)" = "4096.000000" ] || fail "gauge-free is '$(csv_last test gauge-free)'"
 	[ "$(csv_last test uptime)" = "1234.000000" ] || fail "uptime is '$(csv_last test uptime)'"
 	[ "$(csv_last test-phy0 percent-load)" = "12.000000" ] || fail "phy0 load wrong"
-	# Start-up lines, once each, as daemons such as dnsmasq log them.
-	[ "$(log_count info 'started: 1 query in 1 call, read through rpcd.s collectd.ubus')" = 1 ] ||
-		fail "no start-up line: $(grep 'ubus plugin' "$dir/collectd.log" | head -3)"
-	[ "$(log_count info 'connected to ubus at ')" = 1 ] || fail "no connected line"
 }
 
 case_args() {
@@ -448,46 +428,8 @@ case_ubusd_late() {
 	start_ubusd
 	start_object test test "$dir/reply.json"
 	wait_for 10 '[ "$(csv_lines test gauge-free)" -ge 2 ]' || fail "no values after late ubusd"
-	# One warning that ubus is not there yet, then data.
-	[ "$(log_count warning 'cannot connect to ubus')" = 1 ] ||
-		fail "expected 1 connect warning, got $(log_count warning 'cannot connect to ubus')"
-}
-
-# rpcd starts after collectd (boot order): one warning naming rpcd's
-# object, data once it is up.
-case_rpcd_late() {
-	json reply.json "$system_json"
-	NO_RPCD=1 start_ubusd
-	start_object test test "$dir/reply.json"
-	write_conf "$basic_queries"
-	start_collectd
-	sleep 3
-	[ "$(csv_lines test gauge-free)" = 0 ] || fail "values without rpcd"
-	start_rpcd
-	wait_for 10 '[ "$(csv_lines test gauge-free)" -ge 2 ]' || fail "no values after rpcd started"
-	[ "$(log_count warning 'collectd.ubus not found')" = 1 ] ||
-		fail "expected 1 warning about rpcd, got $(log_count warning 'collectd.ubus not found')"
-	alive
-}
-
-# rpcd restarted while collecting: data continues, one warning and one
-# recovery at most.
-case_rpcd_restart() {
-	json reply.json "$system_json"
-	start_ubusd
-	start_object test test "$dir/reply.json"
-	write_conf "$basic_queries"
-	start_collectd
-	wait_for 10 '[ "$(csv_lines test gauge-free)" -ge 2 ]' || fail "no values at start"
-	stop rpcd
-	sleep 2
-	start_rpcd
-	n=$(csv_lines test gauge-free)
-	wait_for 10 '[ "$(csv_lines test gauge-free)" -ge $((n + 2)) ]' || fail "values did not continue"
-	[ "$(log_count warning 'test')" -le 1 ] || fail "more than 1 warning: $(log_count warning 'test')"
-	[ "$(log_count warning 'test')" = "$(log_count info 'test.*recovered')" ] || fail "warning without recovery"
-	[ "$(grep -c '\[error\]' "$dir/collectd.log")" = 0 ] || fail "errors logged"
-	alive
+	[ "$(log_count warning 'test')" = 1 ] || fail "expected 1 warning, got $(log_count warning 'test')"
+	[ "$(log_count info 'test.*recovered')" = 1 ] || fail "expected 1 recovery info"
 }
 
 # A method slower than Timeout: the read gives up waiting but the call stays
@@ -546,7 +488,7 @@ $basic_queries
 	# 16 s. Without the limit it was one call per second.
 	sleep 16
 	stop monitor
-	calls=$(grep -c '^<-.*invoke: {"objid":[-0-9]*,"method":"slow"' "$dir/monitor.out")
+	calls=$(grep -c '^<-.*"method":"slow"' "$dir/monitor.out")
 	[ "$calls" -ge 3 ] && [ "$calls" -le 5 ] ||
 		fail "$calls calls sent in 16 s to a method taking 3 s (one per reply expected, not one per second)"
 	[ "$(csv_lines slow uptime)" -ge 3 ] || fail "late replies not dispatched: $(csv_lines slow uptime)"
@@ -584,7 +526,7 @@ case_shared_call() {
 	start_collectd
 	sleep 8
 	stop monitor
-	calls=$(grep -c '^<-.*invoke: {"objid":[-0-9]*,"method":"get"' "$dir/monitor.out")
+	calls=$(grep -c '^<-.*"method":"get"' "$dir/monitor.out")
 	[ "$calls" -ge 6 ] && [ "$calls" -le 9 ] ||
 		fail "$calls calls in 8 s at a 1 s interval (one shared call expected, not two)"
 	[ "$(csv_lines sta-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01 signal_power-signal)" -ge 5 ] ||
@@ -594,66 +536,6 @@ case_shared_call() {
 	[ "$(log_count info 'queries "sta", "lm" share one call of usteer get')" = 1 ] ||
 		fail "no info line about the shared call"
 	[ "$(grep -c '\[error\]' "$dir/collectd.log")" = 0 ] || fail "errors logged"
-	alive
-}
-
-# All calls of one interval go in one read of collectd.ubus: three objects
-# at 1 s (one of them the lookup naming another's keys) and one query at
-# 3 s make about 1 + 1/3 reads a second; names apply from the first read.
-case_one_read() {
-	json reply.json "$system_json"
-	json names.json '{"PHY0": {"name": "radio-a"}}'
-	start_ubusd
-	start_object test test "$dir/reply.json"
-	start_object names names "$dir/names.json"
-	start_object other other "$dir/reply.json"
-	write_conf '  <Query "names">
-    Object "names"
-    Method "get"
-    <Value name>
-      Path "*.name"
-    </Value>
-  </Query>
-  <Query "radio">
-    Object "test"
-    Method "get"
-    Path "radios.*{names.name}"
-    <Value>
-      Path "load"
-      Type "percent"
-    </Value>
-  </Query>
-  <Query "free">
-    Object "other"
-    Method "get"
-    <Value>
-      Path "memory.free"
-      Type "gauge"
-    </Value>
-  </Query>
-  <Query "slow">
-    Object "other"
-    Method "get"
-    Interval 3
-    <Value>
-      Path "uptime"
-      Type "uptime"
-    </Value>
-  </Query>'
-	start monitor "$host/bin/ubus" -s "$dir/ubus.sock" monitor
-	start_collectd
-	sleep 9
-	stop monitor
-	reads=$(grep -c '^<-.*invoke: {"objid":[-0-9]*,"method":"read"' "$dir/monitor.out")
-	[ "$reads" -ge 9 ] && [ "$reads" -le 14 ] ||
-		fail "$reads reads of collectd.ubus in 9 s (about 12 expected: 9 at 1 s, 3 at 3 s)"
-	[ "$(csv_lines radio-radio-a percent-load)" -ge 7 ] || fail "named radio not dispatched"
-	[ ! -d "$dir/csv/it/ubus-radio-PHY0" ] && [ ! -d "$dir/csv/it/ubus-radio-phy0" ] ||
-		fail "a value named before its lookup applied"
-	[ "$(csv_lines free gauge-free)" -ge 7 ] || fail "free not dispatched"
-	[ "$(csv_lines slow uptime)" -ge 2 ] || fail "slow (3 s) not dispatched"
-	[ "$(log_count info 'in 2 requests')" = 1 ] || fail "no start line with 2 requests"
-	[ "$(grep -c '\[error\]\|\[warning\]' "$dir/collectd.log")" = 0 ] || fail "errors or warnings logged"
 	alive
 }
 
@@ -685,7 +567,7 @@ $q
 	start_collectd
 	sleep 16
 	stop monitor
-	calls=$(grep -c '^<-.*invoke: {"objid":[-0-9]*,"method":"slow"' "$dir/monitor.out")
+	calls=$(grep -c '^<-.*"method":"slow"' "$dir/monitor.out")
 	[ "$calls" -ge 3 ] && [ "$calls" -le 5 ] ||
 		fail "$calls calls in 16 s for two queries sharing a 3 s method"
 	[ "$(csv_lines a uptime)" -ge 3 ] && [ "$(csv_lines b memory-free)" -ge 3 ] ||
@@ -695,70 +577,6 @@ $q
 	alive
 }
 
-# The rpcd object alone: reads of several calls, names, path errors,
-# lookups within a read and kept between reads, a slow call answered at
-# the deadline beside a fast one, and rpcd answering while it is pending.
-case_rpcd_methods() {
-	json reply.json "$system_json"
-	json names.json '{"PHY0": {"name": "radio-a"}}'
-	start_ubusd
-	start_object test test "$dir/reply.json"
-	start_object names names "$dir/names.json"
-	start_object fast fast "$dir/reply.json"
-	start_rpcd
-	u() { "$host/bin/ubus" -s "$dir/ubus.sock" "$@" 2>&1; }
-	rd() { u -t 10 call collectd.ubus read "{\"calls\": [$1]${2:-}}" | tr -d ' \n\t'; }
-	free='{"path": "memory.free", "base": "q", "type": "gauge"}'
-	load='{"path": "radios.*.load", "base": "q", "type": "percent"}'
-	up='{"path": "uptime", "base": "q", "type": "uptime"}'
-	marked='{"path": "radios.*{names.name}.load", "base": "q", "type": "percent"}'
-	names='{"object": "names", "method": "get", "paths": [{"path": "*.name", "lookup": "names.name"}]}'
-	slow3='{"object": "test", "method": "slow", "args": {"ms": 3000}, "paths": ['"$up"']}'
-	r=$(rd "{\"object\": \"test\", \"method\": \"get\", \"paths\": [$free, $load]}")
-	[ "$r" = '{"values":[[0,"q","free",4096],[1,"q-phy0","load",12],[1,"q-phy1","load",40]],"calls":[[0,false]]}' ] || fail "read: $r"
-	r=$(rd "{\"object\": \"test\", \"method\": \"get\", \"paths\": [$free, {\"path\": \"a..b\", \"base\": \"q\", \"type\": \"gauge\"}, \"x\"]}")
-	[ "$r" = '{"values":[[0,"q","free",4096]],"calls":[[0,false]],"errors":[[1,"invalidPath\"a..b\":unexpected\".\"atoffset1"],[2,"invalidpathentry"]]}' ] ||
-		fail "read with bad paths: $r"
-	# The lookup call names the other call's values in the same read, and
-	# its table is kept for later reads.
-	r=$(rd "{\"object\": \"test\", \"method\": \"get\", \"paths\": [$marked]}, $names" ', "lookups": ["names.name"]')
-	[ "$r" = '{"values":[[0,"q-radio-a","load",12],[0,"q-phy1","load",40]],"calls":[[0,false],[0,false]]}' ] || fail "read with a mark: $r"
-	r=$(rd "{\"object\": \"test\", \"method\": \"get\", \"paths\": [$marked]}" ', "lookups": ["names.name"]')
-	[ "$r" = '{"values":[[0,"q-radio-a","load",12],[0,"q-phy1","load",40]],"calls":[[0,false]]}' ] || fail "table kept: $r"
-	r=$(u call collectd.ubus read "{\"calls\": [{\"object\": \"test\", \"method\": \"get\", \"paths\": [$up]}], \"ubus_rpc_session\": \"00000000000000000000000000000000\"}")
-	echo "$r" | grep -q 'Permission denied' || fail "web session not refused: $r"
-	r=$(rd '{"object": "nosuch", "method": "get", "paths": [{"path": "a..b"}]}')
-	echo "$r" | grep -q '"calls":\[\[4,false\]\]' || fail "missing object: $r"
-	echo "$r" | grep -q 'unexpected.*atoffset1' || fail "path errors not sent with a failure: $r"
-	for bad in '{"calls": [{"object": "test", "method": "get", "paths": "a"}]}' '{"calls": []}' \
-		'{"calls": [5]}' '{"object": "test", "method": "get", "paths": []}'; do
-		r=$(u call collectd.ubus read "$bad")
-		echo "$r" | grep -q 'Invalid argument' || fail "not refused: $bad: $r"
-	done
-	# A slow call beside a fast one, default wait (2 s): answered at the
-	# deadline with the fast call's values; rpcd answers others meanwhile.
-	a=$(date +%s%N)
-	rd "$slow3, {\"object\": \"fast\", \"method\": \"get\", \"paths\": [$free]}" >"$dir/slow.out" &
-	slow=$!
-	sleep 0.5
-	b=$(date +%s%N)
-	rd "$names" >/dev/null
-	c=$(date +%s%N)
-	[ $(((c - b) / 1000000)) -lt 500 ] || fail "rpcd blocked by a slow call: $(((c - b) / 1000000)) ms"
-	wait "$slow"
-	d=$(date +%s%N)
-	[ "$(cat "$dir/slow.out")" = '{"values":[[1,"q","free",4096]],"calls":[[7,false],[0,false]]}' ] ||
-		fail "slow beside fast: $(cat "$dir/slow.out")"
-	t=$(((d - a) / 1000000))
-	[ "$t" -ge 1800 ] && [ "$t" -lt 2500 ] || fail "deadline answer after $t ms, want ~1900"
-	sleep 1.5
-	# The reply that came too late is kept for the next read, marked late.
-	r=$(rd "$slow3")
-	[ "$r" = '{"values":[[0,"q","",1234]],"calls":[[0,true]]}' ] || fail "late reply: $r"
-	r=$(rd '{"object": "test", "method": "slow", "args": {"ms": 1000}, "paths": ['"$up"']}' ', "wait": 5000')
-	[ "$r" = '{"values":[[0,"q","",1234]],"calls":[[0,false]]}' ] || fail "slow read within its wait: $r"
-}
-
 # bad CONF_BODY PATTERN: collectd -T must log an ERROR matching PATTERN.
 bad() {
 	write_conf "$1"
@@ -766,14 +584,9 @@ bad() {
 	"$tree/collectd" -T -C "$dir/collectd.conf" >"$dir/t.out" 2>&1
 	grep -q "\[error\] ubus plugin: .*$2" "$dir/collectd.log" ||
 		fail "no error matching '$2' for: $(echo "$1" | tr -s ' \n' ' ')"
-	# The one query is gone, at config or at the first read: said once.
-	[ "$(log_count warning 'no valid <Query> configured')" = 1 ] ||
-		fail "no 'no valid <Query>' warning for: $(echo "$1" | tr -s ' \n' ' ')"
 }
 
 case_bad_config() {
-	# Path mistakes are reported by rpcd at the first read.
-	start_ubusd
 	q='  <Query "q">
     Object "test"
     Method "get"'
@@ -814,21 +627,12 @@ $q
       Type \"gauge\"
     </Value>
   </Query>" 'a\.\.b'
-	# A method that changes the system is refused by rpcd, never called.
-	bad '  <Query "q">
-    Object "test"
-    Method "reboot"
-    <Value>
-      Path "x"
-      Type "gauge"
-    </Value>
-  </Query>' 'calling test reboot is refused: it may change the system'
 	bad "$q
     <Value>
       Path \"[\\\"a\"
       Type \"gauge\"
     </Value>
-  </Query>" 'unexpected "\[" at offset 0'
+  </Query>" 'unterminated string at offset 1'
 	bad '  <Query "q">
     Method "get"
     <Value>
@@ -859,10 +663,10 @@ $q
 	bad "$q
     Path \"*\"
     <Value>
-      Path \"x..y\"
+      Path \"@.x\"
       Type \"gauge\"
     </Value>
-  </Query>" 'below the query.s Path "\*"): unexpected "\." at offset 1'
+  </Query>" 'below the query.s Path "\*"'
 	bad "$q
     <Value n>
       Path \"*.*.name\"
@@ -885,6 +689,16 @@ $q
     </Value>
   </Query>" 'exactly one "\*"'
 	bad "$q
+    <Value>
+      Path \"x\"
+      Type \"gauge\"
+    </Value>
+    <Value>
+      Path \"x\"
+      Type \"gauge\"
+    </Value>
+  </Query>" 'both'
+	bad "$q
     Colour \"red\"
     <Value>
       Path \"x\"
@@ -893,7 +707,7 @@ $q
   </Query>" 'Colour'
 }
 
-all="rpcd_methods rpcd_late rpcd_restart basic args brackets map shared_call one_read shared_slow object_missing object_restart ubusd_restart ubusd_late timeout slow_no_hammer reply_changes object_flapping ubusd_killed_mid_call ubusd_frozen bad_config"
+all="basic args brackets map shared_call shared_slow object_missing object_restart ubusd_restart ubusd_late timeout slow_no_hammer reply_changes object_flapping ubusd_killed_mid_call ubusd_frozen bad_config"
 [ ! -x "$tree/collectd" ] || [ ! -f "$tree/.libs/ubus.so" ] && {
 	echo "integration: CANNOT TEST: build with tools/host-collectd.sh first"
 	exit 1

@@ -1,12 +1,15 @@
 --- a/Makefile.am
 +++ b/Makefile.am
-@@ -2157,6 +2157,13 @@ ubi_la_LDFLAGS = $(PLUGIN_LDFLAGS)
+@@ -2157,6 +2157,16 @@ ubi_la_LDFLAGS = $(PLUGIN_LDFLAGS)
  ubi_la_LIBADD = libignorelist.la
  endif
  
 +if BUILD_PLUGIN_UBUS
 +pkglib_LTLIBRARIES += ubus.la
-+ubus_la_SOURCES = src/ubus.c
++ubus_la_SOURCES = \
++	src/ubus.c \
++	src/utils/ubus_path/ubus_path.c \
++	src/utils/ubus_path/ubus_path.h
 +ubus_la_LDFLAGS = $(PLUGIN_LDFLAGS)
 +ubus_la_LIBADD = -lubus -lblobmsg_json -lubox
 +endif
@@ -154,7 +157,7 @@
 +
 +=item B<Timeout> I<Milliseconds>
 +
-+How long to wait for the calls of each interval. Must be shorter than the query's interval.
++How long to wait for each reply. Must be shorter than the query's interval.
 +Default: B<2000>.
 +
 +=item E<lt>B<Query> I<Name>E<gt>
@@ -210,7 +213,7 @@
 +(C<radio-phy0>). With several B<*>, every matched key is appended, in path
 +order (C<usteer-hostapd.phy1-ap0-aa_bb_cc_dd_ee_01> for C<*.*.signal>).
 +Strings, tables and missing fields are skipped. Required unless the query
-+has a B<Path>.
++has a B<Path>; then it may not start with C<@> or C<$>.
 +
 +A mark B<{>I<Query>B<.>I<Name>B<}> right after a B<*> replaces the key that
 +B<*> matched with a name from the lookup I<Name> of query I<Query>, compared
@@ -260,8 +263,8 @@
 +Queries with the same B<Object>, B<Method>, B<Args> and interval share one
 +call: the method is called once per interval and every one of them reads the
 +reply. Characters other than letters, digits, C<.>, C<_> and C<-> in
-+instances are replaced with C<_>. Give each value its own name: two values
-+with the same name collide.
++instances are replaced with C<_>. Two values of one query that would always
++get the same name are a configuration error.
 +
  =head2 Plugin C<unixsock>
  
