@@ -59,12 +59,34 @@ integration:
 # Benchmark of the reply path, without sanitizers (not part of check).
 .PHONY: bench
 BENCH_WRAP := -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=strdup
-build/bench: tests/bench.c tests/stubs.c src/ubus.c $(PATH_SRC) Makefile
+build/bench: tests/bench.c tests/real_config.c tests/real_config.h tests/stubs.c src/ubus.c $(PATH_SRC) Makefile
 	@echo "  CC      $@"; $(CC) -std=gnu11 -O2 -DSTUBS_REAL_CONFIG -DHAVE_CONFIG_H -Isrc \
 		-isystem $(CD)/src -isystem $(CD)/src/daemon -isystem $(HOST)/include \
-		-o $@ tests/bench.c tests/stubs.c $(PATH_SRC) \
+		-o $@ tests/bench.c tests/real_config.c tests/stubs.c $(PATH_SRC) \
 		$(CD)/src/utils/common/common.c $(CD)/src/daemon/utils_complain.c \
 		$(CD)/src/daemon/utils_time.c $(BENCH_WRAP) $(UNIT_LIBS)
 
 bench: build/bench
 	@./build/bench
+
+# libFuzzer targets (clang): the path parser, and any bytes as a reply.
+# make fuzz runs each for FUZZ_SECONDS (default 60), keeping its corpus in
+# build/fuzz/; check runs each for 5 seconds.
+.PHONY: fuzz fuzz-short
+FUZZ_SECONDS ?= 60
+FUZZ_CC := clang -std=gnu11 -g -O1 -fsanitize=fuzzer,address,undefined \
+	-fno-sanitize-recover=undefined -DHAVE_CONFIG_H -Isrc -isystem $(CD)/src \
+	-isystem $(CD)/src/daemon -isystem $(HOST)/include
+build/fuzz_path: tests/fuzz_path.c $(PATH_SRC) src/utils/ubus_path/ubus_path.h Makefile
+	@echo "  CC      $@"; $(FUZZ_CC) -o $@ tests/fuzz_path.c $(PATH_SRC)
+build/fuzz_reply: tests/fuzz_reply.c tests/real_config.c tests/real_config.h \
+		tests/stubs.c src/ubus.c $(PATH_SRC) Makefile
+	@echo "  CC      $@"; $(FUZZ_CC) -DSTUBS_REAL_CONFIG -o $@ tests/fuzz_reply.c \
+		tests/real_config.c tests/stubs.c $(PATH_SRC) \
+		$(CD)/src/utils/common/common.c $(CD)/src/daemon/utils_complain.c \
+		$(CD)/src/daemon/utils_time.c $(UNIT_LIBS)
+fuzz: build/fuzz_path build/fuzz_reply
+	@sh tools/fuzz.sh $(FUZZ_SECONDS)
+fuzz-short: build/fuzz_path build/fuzz_reply
+	@sh tools/fuzz.sh 5
+check: fuzz-short

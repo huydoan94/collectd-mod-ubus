@@ -39,12 +39,6 @@ from the official feed keep working alongside.
 - **Release firmware (for example 25.12):** build both packages with the
   SDK of your release; see [Building it yourself](#building-it-yourself).
 
-The plugin works through rpcd, OpenWrt's ubus helper that LuCI also uses,
-so it needs rpcd's ucode support (`rpcd-mod-ucode`, `ucode-mod-ubus`,
-`ucode-mod-uloop`, `ucode-mod-log`);
-apk installs them from the official feed by itself. Installing reloads
-rpcd once so it loads the plugin's script; LuCI logins are kept.
-
 ## Quick start: ready-made examples
 
 Pick an example, add it to your config and restart collectd. On the router:
@@ -73,14 +67,7 @@ values: for example its `network`, `csv` or `rrdtool` plugin, as you
 already use for other collectd data. (LuCI's statistics pages only draw
 plugins they know, so they do not show these series.)
 
-Check with `logread -e 'ubus plugin'`. A good start looks like:
-
-```
-ubus plugin: started: 1 query in 1 call, read through rpcd's collectd.ubus
-ubus plugin: connected to ubus at its default socket
-```
-
-A mistake in a path is logged at the first read, a few seconds later.
+Check with `logread -e 'ubus plugin'`: no errors means it is collecting.
 
 ## Writing your own query
 
@@ -254,24 +241,17 @@ rather than every few seconds:
   and one "recovered" line when it is back. Nothing else to do.
 - **ubus restarts:** the plugin reconnects by itself.
 - **A service answers slowly:** the plugin never asks again while it is
-  still waiting, so a slow service is not flooded with requests. A late
-  answer's values are recorded at the next read. After 30 s without an
-  answer it asks again.
+  still waiting, so a slow service is not flooded with requests. The values
+  arrive when the answer does. After 60 s without an answer it asks again.
 - **A reply changes after an update:** numbers that are missing or no
   longer numbers are skipped; the others keep coming.
 - **A mistake in the configuration:** an error in the log names the query
   and the problem (with the position in the path). That query is skipped;
-  the others run. Options and types are checked at start, paths at the
-  first read.
-- **"rpcd object collectd.ubus not found":** rpcd has not loaded the
-  plugin's script yet. `service rpcd reload` fixes it; until then nothing
-  is collected, and the plugin starts by itself once rpcd answers.
-- **rpcd restarts:** collecting continues; host names fall back to MAC
-  addresses until the next names lookup.
+  the others run.
 
 One limit: if ubus itself stops responding at the exact moment the plugin
-first connects or looks up rpcd, the ubus queries wait until it responds.
-collectd and its other plugins keep running.
+first connects or looks up a service, the ubus queries wait until it
+responds. collectd and its other plugins keep running.
 
 ## Reference
 
@@ -280,7 +260,7 @@ collectd and its other plugins keep running.
 ```
 config plugin 'ubus'
 	option enable '1'
-	option Timeout '2000'          # ms to wait for each interval's calls, default 2000
+	option Timeout '2000'          # ms to wait per call, default 2000
 	option Socket '/var/run/ubus/ubus.sock'   # default: the usual socket
 
 config ubus_query 'eth0'          # the section name is the query name
@@ -331,53 +311,33 @@ LoadPlugin ubus
 - Keys are joined with dots; `*` takes every key or list entry at that
   level, and a path may hold several `*`.
 - Brackets select one key or entry: `["key.with.dots"]` or
-  `['key']`, `[0]`, `[*]`, with nothing else inside the brackets.
-- A path may start with `@` or `$` as in jsonfilter (`@.memory.free`).
+  `['key']`, `[0]`, `[*]`. Spaces just inside brackets are allowed.
+- A path may start with `@` or `$` as in jsonfilter (`@.memory.free`); with
+  a common start, only the common start may.
 - jsonfilter's filters (`[@.x > 1]`) and lists of keys (`[a,b]`) are not
   supported: such a path is a configuration error.
-- A key in double quotes is a JSON string (`\"`, `\\`, `\u00e9`); a key
-  in single quotes is taken as written and cannot hold a backslash.
+- Quoted keys take jsonfilter's escapes (`\"`, `\\`, `\n`, `\x41`,
+  `é`, …) and may be up to 127 bytes.
 - `{` right after a `*` starts a mark `{query.table}`, split at its last
   dot; a mark anywhere else is an error, and a key that contains `{` goes
   in brackets (`["a{b"]`). A path can carry several marks, each on its own
   `*`.
 - A lookup's path needs exactly one `*` (the key the names are looked up
   by) and no marks.
-- Give each value its own series name (with `TypeInstance` if needed):
-  two values with the same name collide, and collectd keeps one of them
-  and logs "Value too old" for the other.
-
-### How it works
-
-collectd-mod-ubus has two parts. A ucode script in rpcd publishes the
-ubus object `collectd.ubus`: it calls the services, picks the numbers out
-of their replies with your paths, keeps the host-name tables, applies
-the marks and names each number's series. The collectd plugin sends it
-your queries and records the numbers it returns. Only collectd (local root) may use `collectd.ubus`;
-other users and web sessions are refused. Methods that change the system
-are refused too (names starting with a verb such as `set`, `add`, `del`,
-`reboot`, `exec`, `up` or `down`, or ending in `_set` or `_req`): the
-query is dropped with "calling OBJECT METHOD is refused". The list is not
-complete, so treat write access to collectd's configuration like root.
+- Two values of one query that would always get the same series name are a
+  configuration error.
 
 ### Calls
 
 - Each query is one ubus call per interval. Queries with the same object,
   method, `args` and interval share one call, and each reads the reply in
   its own way; the log says so at start.
-- All calls of one interval go to rpcd in one message, which rpcd answers
-  with all their numbers once the calls are done, or just before
-  `Timeout` with those that are: a slow service does not hold up the
-  others. Host-name lookups are applied first, so names are current in
-  the same interval.
-- A call never runs twice at once: rpcd keeps at most one running per
-  object, method and `args`. An answer that comes after `Timeout` is kept
-  by rpcd and its values are recorded at the next read; after 30 s without
-  an answer the call is given up and the next read sends a new one.
-- rpcd calls the service without waiting on it, so a slow service never
-  holds up rpcd or LuCI.
-- The plugin looks rpcd's object up once and remembers it, so it sends one
-  message per interval.
+- A query never has more than one call waiting. A call that gets no answer
+  within `Timeout` stays open, and the values are recorded when the answer
+  comes; after 60 s without an answer it is given up and a new call is
+  sent.
+- The plugin looks each service up once and remembers it, so it sends at
+  most one message per call and interval.
 
 ## Building it yourself
 
@@ -407,9 +367,8 @@ The packages land in `bin/packages/<arch>/packages/`.
 ## Development
 
 [`docs/agents/build-and-test.md`](docs/agents/build-and-test.md) explains
-the tests: `make check` runs the C unit tests, the ucode tests, a
-strict-warnings build, the style check, and integration tests against a
-real ubusd, rpcd and collectd on the host.
+the tests: `make check` runs unit tests, a strict-warnings build, the style
+check, and integration tests against a real ubusd and collectd on the host.
 
 CI ([`.github/workflows/build.yml`](.github/workflows/build.yml)) builds
 the packages with the newest OpenWrt snapshot SDK against the newest

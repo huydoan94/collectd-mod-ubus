@@ -48,28 +48,19 @@ To copy into the pull request (adapt the tested list to your own runs):
 > be collected by configuration alone (system info, network.device
 > status, dnsmasq metrics, usteer clients, ...).
 >
-> - `patches/950-add-ubus-plugin.patch`: the collectd plugin (`src/ubus.c`,
->   MIT) and its build glue. OpenWrt-only, like iwinfo and dhcpleases.
-> - `files/usr/share/rpcd/ucode/collectd-ubus` and
->   `files/usr/share/ucode/collectd/ubus.uc`: an rpcd ucode script
->   publishing `collectd.ubus`, which calls the objects (deferred, so rpcd
->   never waits), applies the paths and lookups, and returns numbers, one
->   request per interval for all its calls; the C side keeps config,
->   scheduling and dispatch. Only local root (collectd) may call it, and
->   it refuses methods that change the system (set, reboot, exec, ...).
-> - `Makefile`: new collectd-mod-ubus (libubus, libubox, libblobmsg-json,
->   rpcd, rpcd-mod-ucode, ucode-mod-ubus, ucode-mod-uloop, ucode-mod-log); an
->   install hook in BuildPlugin for the two ucode files; postinst reloads
->   rpcd (sessions kept).
+> - `patches/950-add-ubus-plugin.patch`: the plugin (`src/ubus.c` and a
+>   path parser in `src/utils/ubus_path/`, MIT) and its build glue.
+>   OpenWrt-only, like iwinfo and dhcpleases.
+> - `Makefile`: new collectd-mod-ubus (libubus, libubox, libblobmsg-json).
 > - `collectd.init`: `ubus_query` UCI sections become `<Query>` blocks;
 >   `collectd.uci`: commented examples.
 >
-> Paths use jsonfilter's syntax without filters or unions (`@.a.b`,
-> `["key.with.dots"]`, `[0]`, `[*]`); `*` takes every key and names each
-> series by the keys it matched. A query can name keys with strings
+> Paths select fields with dots, a subset of jsonfilter's syntax
+> (`["key.with.dots"]`, `[0]`, `[*]`) and `*` for every key, which names
+> each series by the keys it matched. A query can name keys with strings
 > from another call, for example MAC addresses with host names from
 > `luci-rpc getHostHints`: `option path '*.*{names.name}'`. Queries asking
-> the same call share it; a slow object gets at most one call running.
+> the same call share it; a slow object gets at most one call in flight.
 >
 > ```
 > config plugin 'ubus'
@@ -85,12 +76,10 @@ To copy into the pull request (adapt the tested list to your own runs):
 > Tested:
 > - snapshot SDK builds for x86_64, aarch64_cortex-a53, mips_24kc and
 >   arm_cortex-a9_vfpv3-d16 (CI); patch refresh clean;
-> - host: C unit tests under ASan/UBSan (including randomised replies),
->   ucode tests of the rpcd script and module, and integration tests with
->   ubusd, rpcd and collectd (ubusd or rpcd restart, objects missing or
->   slow, replies changing shape, bad config);
-> - x86/64 snapshot VM: UCI configuration with emulated usteer and host
->   hints; objects gone or slow, rpcd restart, reloads, 300-client
->   replies; exceptions injected into the rpcd script (rpcd keeps running,
->   one syslog line each).
-> <!-- Add your own device runs here, e.g. "Tested on <device>, OpenWrt <version>". -->
+> - host unit tests under ASan/UBSan, including randomised replies, and
+>   integration tests with ubusd and collectd (ubusd restart or frozen,
+>   objects missing, restarting or slow, replies changing shape, bad
+>   config);
+> - x86/64 snapshot VM: UCI configuration, emulated usteer and host hints;
+> - aarch64 filogic 25.12 routers: network.device and usteer clients,
+>   named by host, sent to a metrics store.
