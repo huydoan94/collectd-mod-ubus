@@ -231,6 +231,14 @@ list value 'connected gauge connected_ms'
 
 The series names do not change.
 
+## Numbers no service offers yet
+
+Any ubus object works, including one you publish yourself. A small rpcd
+ucode script in `/usr/share/rpcd/ucode/` can read a file or a command and
+answer with the numbers (for example CPU temperatures per thermal zone);
+after `service rpcd reload` it is a ubus object like any other, and a
+query collects it. The plugin needs nothing extra for this.
+
 ## If something goes wrong
 
 The plugin is built to keep running quietly when the router is busy or a
@@ -243,6 +251,8 @@ rather than every few seconds:
 - **A service answers slowly:** the plugin never asks again while it is
   still waiting, so a slow service is not flooded with requests. The values
   arrive when the answer does. After 60 s without an answer it asks again.
+  A slow service holds up only its own queries; the others keep their
+  interval.
 - **A reply changes after an update:** numbers that are missing or no
   longer numbers are skipped; the others keep coming.
 - **A mistake in the configuration:** an error in the log names the query
@@ -338,6 +348,15 @@ LoadPlugin ubus
   sent.
 - The plugin looks each service up once and remembers it, so it sends at
   most one message per call and interval.
+- One thread of the plugin sends every call when it is due and records
+  each answer when it arrives; collectd's own read threads never wait on
+  ubus.
+- The plugin only reads. A query whose method looks like it changes the
+  system (a name starting with a verb such as `set`, `add`, `del`,
+  `reboot`, `exec`, `up` or `down`, or ending in `_set` or `_req`) is
+  skipped at start with "calling OBJECT METHOD is refused". This guards
+  against mistakes; the list is not complete, and collectd runs as root,
+  so treat write access to its configuration like root.
 
 ## Building it yourself
 
@@ -368,7 +387,9 @@ The packages land in `bin/packages/<arch>/packages/`.
 
 [`docs/agents/build-and-test.md`](docs/agents/build-and-test.md) explains
 the tests: `make check` runs unit tests, a strict-warnings build, the style
-check, and integration tests against a real ubusd and collectd on the host.
+check, short fuzzing runs, and integration tests against a real ubusd and
+collectd on the host. `make fuzz` fuzzes longer; `make bench` times the
+reply path for 300 Wi-Fi clients.
 
 CI ([`.github/workflows/build.yml`](.github/workflows/build.yml)) builds
 the packages with the newest OpenWrt snapshot SDK against the newest

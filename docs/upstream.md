@@ -60,7 +60,10 @@ To copy into the pull request (adapt the tested list to your own runs):
 > each series by the keys it matched. A query can name keys with strings
 > from another call, for example MAC addresses with host names from
 > `luci-rpc getHostHints`: `option path '*.*{names.name}'`. Queries asking
-> the same call share it; a slow object gets at most one call in flight.
+> the same call share it; a slow object gets at most one call in flight
+> and holds up only its own queries (one thread of the plugin sends the
+> calls and dispatches each reply when it arrives). Methods that change
+> the system (set, reboot, exec, ...) are refused at start.
 >
 > ```
 > config plugin 'ubus'
@@ -76,10 +79,9 @@ To copy into the pull request (adapt the tested list to your own runs):
 > Tested:
 > - snapshot SDK builds for x86_64, aarch64_cortex-a53, mips_24kc and
 >   arm_cortex-a9_vfpv3-d16 (CI); patch refresh clean;
-> - host unit tests under ASan/UBSan, including randomised replies, and
+> - host unit tests under ASan/UBSan, including randomised replies,
+>   libFuzzer runs of the path parser and the reply walker, and
 >   integration tests with ubusd and collectd (ubusd restart or frozen,
->   objects missing, restarting or slow, replies changing shape, bad
->   config);
-> - x86/64 snapshot VM: UCI configuration, emulated usteer and host hints;
-> - aarch64 filogic 25.12 routers: network.device and usteer clients,
->   named by host, sent to a metrics store.
+>   objects missing, restarting or slow, a slow object beside a fast one,
+>   shutdown with a call in flight, replies changing shape, bad config);
+> <!-- Add your own SDK, VM and device runs here, e.g. "Tested on <device>, OpenWrt <version>". -->

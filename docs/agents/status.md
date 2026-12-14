@@ -21,16 +21,27 @@ maintainer's.
   `network.device status` with a `*` path, and a second one collects
   usteer `connected_clients` with `*.*` paths (signal, BTM capability and
   status of every client on both radios), sent to a metrics store.
-- Not verified: other targets (mips), CPU and memory cost.
+- Back to all-C (2026-12-14), with one ubus thread, refusal of calls
+  that change the system, reused lookup tables and names made once per
+  key: host `make check` (unit, fuzzing, 19 integration cases) only; not
+  yet built in the SDK or run on a VM or router. Real-hardware results
+  above are for 0.1/0.2 builds.
+- Cost: on the host, the reply path for 300 Wi-Fi clients with a lookup
+  and three values each takes about 0.2 ms per reply (`make bench`; about
+  0.36 ms before the per-reply work was cut). 0.2.4 measured on a filogic
+  router: rpcd 1.8 ms and collectd 21 ms of CPU per second.
+- Not verified: other targets (mips).
 - Failure handling (host, `make check`): reply changing shape, object
   flapping, ubusd killed mid-call, ubusd frozen; a randomized reply test
   under ASan. Object ids are cached, so a frozen ubusd costs a timeout.
-  One call running per object, method and args, kept by rpcd: a method
-  slower than the interval gets one call per reply (host: 3-5 calls in 16 s
-  to a 3 s method at 1 s interval).
+  One call in flight per call group: a method slower than the interval
+  gets one call per reply (host: 3-5 calls in 16 s to a 3 s method at 1 s
+  interval). Slow objects hold up only themselves (host: three objects
+  taking 5 s with Timeout 900 left a 1 s query at most 1.5 s apart; v0.1.0
+  had gaps of 4.7 s).
 - Known limit: `ubus_lookup_id()` and connecting have no timeout in libubus;
-  they now run only at the first read, after a reconnect or "Not found".
-- Deferred minors: reads of different intervals share one lock, so one can
-  wait for another's Timeout (calls of one interval are one read, answered
-  by rpcd at the deadline with what is done); a change of failure kind is
-  not logged again until recovery; reconnects are not logged.
+  they run only at start, after a reconnect or "Not found", and ubusd
+  answers lookups itself. A ubusd frozen during one stops the plugin's
+  thread (not collectd) until it resumes.
+- Deferred minors: a change of failure kind is not logged again until
+  recovery; reconnects are not logged.

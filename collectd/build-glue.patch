@@ -118,7 +118,7 @@
  #	SocketGroup "collectd"
 --- a/src/collectd.conf.pod
 +++ b/src/collectd.conf.pod
-@@ -10043,6 +10043,150 @@ matched.
+@@ -10043,6 +10043,153 @@ matched.
  
  =back
  
@@ -157,8 +157,9 @@
 +
 +=item B<Timeout> I<Milliseconds>
 +
-+How long to wait for each reply. Must be shorter than the query's interval.
-+Default: B<2000>.
++How long to wait for each reply before warning that it is late; a late reply
++is still used, and no new call is made until it comes. Must be shorter than
++the query's interval. Default: B<2000>.
 +
 +=item E<lt>B<Query> I<Name>E<gt>
 +
@@ -172,7 +173,9 @@
 +
 +=item B<Method> I<Method>
 +
-+The method to call. Required.
++The method to call. Required. Methods whose names say they change the system
++(starting with a verb such as C<set>, C<add>, C<del>, C<reboot>, C<exec>,
++C<up> or C<down>, or ending in C<_set> or C<_req>) are refused.
 +
 +=item B<Args> I<JSON>
 +
