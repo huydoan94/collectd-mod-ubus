@@ -1,8 +1,8 @@
 diff --git a/utils/collectd/Makefile b/utils/collectd/Makefile
-index daae23a..f3b4c50 100644
+index 599352d..eba7171 100644
 --- a/utils/collectd/Makefile
 +++ b/utils/collectd/Makefile
-@@ -203,6 +203,7 @@ COLLECTD_PLUGINS_SELECTED:= \
+@@ -202,6 +202,7 @@ COLLECTD_PLUGINS_SELECTED:= \
  	thermal \
  	threshold \
  	ubi \
@@ -10,7 +10,7 @@ index daae23a..f3b4c50 100644
  	unixsock \
  	uptime \
  	users \
-@@ -391,6 +392,7 @@ define BuildPlugin
+@@ -390,6 +391,7 @@ define BuildPlugin
  		$(INSTALL_DATA) ./files/usr/share/collectd/plugin/$(subst -,_,$(1)).json \
  			$$(1)/usr/share/collectd/plugin/$(subst -,_,$(1)).json ; \
  	fi
@@ -18,7 +18,7 @@ index daae23a..f3b4c50 100644
    endef
  
    $$(eval $$(call BuildPackage,collectd-mod-$(1)))
-@@ -521,6 +523,23 @@ $(eval $(call BuildPlugin,tcpconns,TCP connection tracking input,tcpconns,))
+@@ -520,6 +522,23 @@ $(eval $(call BuildPlugin,tcpconns,TCP connection tracking input,tcpconns,))
  $(eval $(call BuildPlugin,thermal,system temperatures input,thermal,))
  $(eval $(call BuildPlugin,threshold,Notifications and thresholds,threshold,))
  $(eval $(call BuildPlugin,ubi,Unsorted block images,ubi,@NAND_SUPPORT))

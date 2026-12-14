@@ -1,6 +1,6 @@
 #!/bin/sh
 # host-collectd.sh: builds collectd with the ubus plugin for the host.
-# The tree is collectd 5.12.0 plus OpenWrt's patches (as the package applies
+# The tree is collectd 5.12.1 plus OpenWrt's patches (as the package applies
 # them), collectd/build-glue.patch and the plugin sources; autotools come from the
 # OpenWrt SDK in OPENWRT_SDK (default: ../openwrt-sdk/x86-sdk-snapshot next to
 # this repository), used in place. Later runs only rebuild ubus.la, unless the glue or
@@ -35,7 +35,7 @@ git -C "$checkout" cat-file -e "$base" 2>/dev/null || {
 owrt_patches() {
 	git -C "$checkout" ls-tree --name-only "$base" utils/collectd/patches/ | sort
 }
-[ -f "$build/dl/collectd-5.12.0.tar.bz2" ] || { echo "host-collectd: run tools/host-deps.sh first"; exit 1; }
+[ -f "$build/dl/collectd-5.12.1.tar.bz2" ] || { echo "host-collectd: run tools/host-deps.sh first"; exit 1; }
 # The SDK's autotools find their data through STAGING_DIR_HOST, as in
 # OpenWrt's include/autotools.mk.
 sdk=${OPENWRT_SDK:-$repo/../openwrt-sdk/x86-sdk-snapshot}
@@ -52,8 +52,8 @@ if [ "$(cat "$tree/.glue-stamp" 2>/dev/null)" != "$stamp" ]; then
 	echo "host-collectd: preparing tree (OpenWrt patches + build glue)"
 	rm -rf "$tree" "$build/collectd-ubus.tmp"
 	mkdir -p "$build/collectd-ubus.tmp"
-	run tar -C "$build/collectd-ubus.tmp" -xjf "$build/dl/collectd-5.12.0.tar.bz2"
-	mv "$build/collectd-ubus.tmp/collectd-5.12.0" "$tree"
+	run tar -C "$build/collectd-ubus.tmp" -xjf "$build/dl/collectd-5.12.1.tar.bz2"
+	mv "$build/collectd-ubus.tmp/collectd-5.12.1" "$tree"
 	rmdir "$build/collectd-ubus.tmp"
 	for p in $(owrt_patches); do
 		git -C "$checkout" show "$base:$p" >"$build/owrt.patch"

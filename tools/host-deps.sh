@@ -3,7 +3,7 @@
 # Output: build/host/{bin,include,lib,sbin,share} (json-c, libubox,
 # libblobmsg_json, libubus, ubusd, uci, ucode with its ubus, uloop and fs
 # modules, rpcd with its ucode plugin) and a configured, built collectd in
-# build/collectd-5.12.0. Commits are those OpenWrt builds.
+# build/collectd-5.12.1. Commits are those OpenWrt builds.
 # Full output goes to build/host-deps.log; VERBOSE=1 shows it.
 # Usage: sh tools/host-deps.sh    (a second run does nothing already done)
 set -eu
@@ -16,8 +16,8 @@ log=$build/host-deps.log
 mkdir -p "$prefix" "$dl"
 : >"$log"
 
-collectd_version=5.12.0
-collectd_sha256=5bae043042c19c31f77eb8464e56a01a5454e0b39fa07cf7ad0f1bfc9c3a09d6
+collectd_version=5.12.1
+collectd_sha256=d4b70449d0baeebecbe7c1f77c834d575a10faf112bceb36cee2753032d04b5e
 collectd_url=https://github.com/collectd/collectd/releases/download/collectd-$collectd_version/collectd-$collectd_version.tar.bz2
 jsonc_version=0.19
 jsonc_sha256=704927172443309a8efeb162060bb215548e1286e5568514007dd2cc35a0a164

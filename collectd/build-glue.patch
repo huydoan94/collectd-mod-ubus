@@ -48,7 +48,7 @@
  #
  # Checks for typedefs, structures, and compiler characteristics.
  #
-@@ -6754,6 +6766,7 @@ plugin_ted="no"
+@@ -6761,6 +6773,7 @@ plugin_ted="no"
  plugin_thermal="no"
  plugin_turbostat="no"
  plugin_ubi="no"
@@ -56,7 +56,7 @@
  plugin_uptime="no"
  plugin_users="no"
  plugin_virt="no"
-@@ -7286,6 +7299,7 @@ AC_PLUGIN([threshold],           [yes],
+@@ -7293,6 +7306,7 @@ AC_PLUGIN([threshold],           [yes],
  AC_PLUGIN([tokyotyrant],         [$with_libtokyotyrant],      [TokyoTyrant database statistics])
  AC_PLUGIN([turbostat],           [$plugin_turbostat],         [Advanced statistic on Intel cpu states])
  AC_PLUGIN([ubi],                 [$plugin_ubi],               [UBIFS statistics])
@@ -64,7 +64,7 @@
  AC_PLUGIN([unixsock],            [yes],                       [Unixsock communication plugin])
  AC_PLUGIN([uptime],              [$plugin_uptime],            [Uptime statistics])
  AC_PLUGIN([users],               [$plugin_users],             [User statistics])
-@@ -7576,6 +7590,7 @@ AC_MSG_RESULT([    oracle  . . . . . . .
+@@ -7583,6 +7597,7 @@ AC_MSG_RESULT([    oracle  . . . . . . .
  AC_MSG_RESULT([    protobuf-c  . . . . . $have_protoc_c])
  AC_MSG_RESULT([    protoc 3  . . . . . . $have_protoc3])
  AC_MSG_RESULT([    iwinfo  . . . . . . . $with_iwinfo])
@@ -72,7 +72,7 @@
  AC_MSG_RESULT()
  AC_MSG_RESULT([  Features:])
  AC_MSG_RESULT([    daemon mode . . . . . $enable_daemon])
-@@ -7737,6 +7752,7 @@ AC_MSG_RESULT([    threshold . . . . . .
+@@ -7744,6 +7759,7 @@ AC_MSG_RESULT([    threshold . . . . . .
  AC_MSG_RESULT([    tokyotyrant . . . . . $enable_tokyotyrant])
  AC_MSG_RESULT([    turbostat . . . . . . $enable_turbostat])
  AC_MSG_RESULT([    ubi . . . . . . . . . $enable_ubi])

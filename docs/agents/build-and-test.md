@@ -11,7 +11,7 @@
 - `tools/host-deps.sh`: fetches the pinned sources (hash-checked tarballs,
   git commits as OpenWrt builds them: libubox, ubus, uci, ucode, rpcd) and
   builds them into `build/host`; collectd is configured in
-  `build/collectd-5.12.0`. The host rpcd loads ucode scripts from
+  `build/collectd-5.12.1`. The host rpcd loads ucode scripts from
   `build/host/share/rpcd/ucode` (compiled in); tests install the script and
   module there. Unix socket paths must stay short (about 108 bytes).
 - Autotools, quilt and clang-format come from the OpenWrt SDK, used in
