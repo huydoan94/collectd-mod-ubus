@@ -320,6 +320,92 @@ static void args_invalid(void) {
   }
 }
 
+/* Reads collectors use are allowed; calls that change the system are not. */
+static void refused_calls(void) {
+  static const char *const allowed[][2] = {
+      {"system", "info"},
+      {"system", "board"},
+      {"network.device", "status"},
+      {"network.interface.wan", "status"},
+      {"network.interface", "dump"},
+      {"network.wireless", "status"},
+      {"dnsmasq", "metrics"},
+      {"usteer", "connected_clients"},
+      {"usteer", "get_clients"},
+      {"hostapd.phy0-ap0", "get_clients"},
+      {"hostapd.phy0-ap0", "get_status"},
+      {"iwinfo", "assoclist"},
+      {"iwinfo", "survey"},
+      {"luci-rpc", "getHostHints"},
+      {"luci", "getVersion"},
+      {"uci", "get"},
+      {"uci", "state"},
+      {"rc", "list"},
+      {"service", "list"},
+      {"file", "stat"},
+      {"hwinfo", "temps"},
+      {"x", "settings"},
+      {"x", "uptime"},
+      {"x", "addresses"},
+      {"x", "download_stats"},
+      {"x", "stats"},
+      {"x", "requests"},
+      {"x", "s"},
+      {"x", ""},
+  };
+  static const char *const refused[][2] = {
+      {"system", "reboot"},
+      {"system", "sysupgrade"},
+      {"system", "signal"},
+      {"system", "watchdog"},
+      {"file", "exec"},
+      {"file", "write"},
+      {"file", "remove"},
+      {"rc", "init"},
+      {"service", "set"},
+      {"service", "delete"},
+      {"service", "state"},
+      {"uci", "set"},
+      {"uci", "commit"},
+      {"uci", "apply"},
+      {"uci", "rollback"},
+      {"session", "create"},
+      {"session", "grant"},
+      {"session", "login"},
+      {"network", "restart"},
+      {"network", "add_host_route"},
+      {"network.interface.wan", "up"},
+      {"network.interface.wan", "down"},
+      {"network.interface.wan", "renew"},
+      {"network.device", "set_state"},
+      {"network.wireless", "reconfigure"},
+      {"hostapd.phy0-ap0", "del_client"},
+      {"hostapd.phy0-ap0", "bss_transition_request"},
+      {"hostapd.phy0-ap0", "switch_chan"},
+      {"hostapd.phy0-ap0", "rrm_nr_set"},
+      {"hostapd.phy0-ap0", "link_measurement_req"},
+      {"hostapd.phy0-ap0", "wps_start"},
+      {"luci", "setPassword"},
+      {"luci", "setInitAction"},
+      {"log", "write"},
+      {"usteer", "set_config"},
+      {"iwinfo", "scan"},
+  };
+
+  for (size_t i = 0; i < STATIC_ARRAY_SIZE(allowed); i++) {
+    if (call_refused(allowed[i][0], allowed[i][1]))
+      fprintf(stderr, "refused_calls: refused %s %s\n", allowed[i][0],
+              allowed[i][1]);
+    EXPECT(!call_refused(allowed[i][0], allowed[i][1]));
+  }
+  for (size_t i = 0; i < STATIC_ARRAY_SIZE(refused); i++) {
+    if (!call_refused(refused[i][0], refused[i][1]))
+      fprintf(stderr, "refused_calls: allowed %s %s\n", refused[i][0],
+              refused[i][1]);
+    EXPECT(call_refused(refused[i][0], refused[i][1]));
+  }
+}
+
 /* Adds a value to q; the strings stay owned by the caller's literals until
  * query_values_clear() detaches them. */
 static void add_value(ubus_query_t *q, const char *path, const char *type,
@@ -1236,6 +1322,7 @@ int main(void) {
   sanitize_long_and_odd_keys();
   args_valid();
   args_invalid();
+  refused_calls();
   dup_detect();
   dispatch_reply();
   dispatch_counter_skips_negative();

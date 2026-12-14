@@ -705,6 +705,14 @@ $q
       Type \"gauge\"
     </Value>
   </Query>" 'Colour'
+	bad '  <Query "q">
+    Object "system"
+    Method "reboot"
+    <Value>
+      Path "x"
+      Type "gauge"
+    </Value>
+  </Query>' 'calling system reboot is refused'
 }
 
 all="basic args brackets map shared_call shared_slow object_missing object_restart ubusd_restart ubusd_late timeout slow_no_hammer reply_changes object_flapping ubusd_killed_mid_call ubusd_frozen bad_config"

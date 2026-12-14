@@ -912,6 +912,42 @@ static int value_build(const ubus_query_t *q, const ubus_path_t *root,
   return 0;
 }
 
+/* Whether calling method of object may change the system, by its name: a
+ * verb, then "_", an upper-case letter or the end (set_config, setPassword,
+ * reboot), or an action suffix (rrm_nr_set, link_measurement_req). Known
+ * verbs only: a guard against configuration mistakes, not a complete list. */
+static bool call_refused(const char *object, const char *method) {
+  static const char *const verbs[] = {
+      "set",     "unset",       "add",     "del",     "delete",
+      "remove",  "rename",      "order",   "update",  "reload",
+      "restart", "reconfigure", "start",   "stop",    "kill",
+      "signal",  "exec",        "write",   "commit",  "apply",
+      "confirm", "rollback",    "revert",  "reboot",  "sysupgrade",
+      "switch",  "create",      "destroy", "grant",   "revoke",
+      "login",   "logout",      "notify",  "wps",     "bss_transition",
+      "event",   "init",        "up",      "down",    "renew",
+      "flush",   "clear",       "reset",   "trigger", "scan",
+      "prepare", "watchdog",
+  };
+  static const char *const suffixes[] = {"_set", "_req", "_request"};
+  size_t len = strlen(method);
+
+  for (size_t i = 0; i < STATIC_ARRAY_SIZE(verbs); i++) {
+    size_t n = strlen(verbs[i]);
+    if (strncmp(method, verbs[i], n) != 0)
+      continue;
+    char next = method[n];
+    if (next == '\0' || next == '_' || (next >= 'A' && next <= 'Z'))
+      return true;
+  }
+  for (size_t i = 0; i < STATIC_ARRAY_SIZE(suffixes); i++) {
+    size_t n = strlen(suffixes[i]);
+    if (len >= n && strcmp(method + len - n, suffixes[i]) == 0)
+      return true;
+  }
+  return strcmp(object, "service") == 0 && strcmp(method, "state") == 0;
+}
+
 /* Parses a <Query> block and adds it to queries. An invalid query is
  * dropped with an error; the other queries still run. */
 static int query_config(oconfig_item_t *ci) {
@@ -964,6 +1000,12 @@ static int query_config(oconfig_item_t *ci) {
   }
   if (status == 0 && q->method == NULL) {
     ERROR("ubus plugin: query \"%s\" needs a Method", q->name);
+    status = -1;
+  }
+  if (status == 0 && call_refused(q->object, q->method)) {
+    ERROR("ubus plugin: query \"%s\": calling %s %s is refused: it may "
+          "change the system; the ubus plugin only reads",
+          q->name, q->object, q->method);
     status = -1;
   }
   if (status == 0 && q->values_num == 0) {
