@@ -17,7 +17,7 @@
   allocations counted; the host is noisy, so compare builds in alternating
   rounds.
 - `tools/host-deps.sh`: fetches the pinned sources (hash-checked) and builds
-  them into `build/host`; collectd is configured in `build/collectd-5.12.1`.
+  them into `build/host`; collectd is configured in `build/collectd-5.13.4`.
   Unix socket paths must stay short (about 108 bytes).
 - Autotools, quilt and clang-format come from the OpenWrt SDK, used in
   place: `OPENWRT_SDK`, default `../openwrt-sdk/x86-sdk-snapshot` next to

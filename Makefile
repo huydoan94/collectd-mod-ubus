@@ -16,7 +16,7 @@ style:
 # Unit tests: tests/unit.c includes src/ubus.c, tests/unit_path.c tests the
 # path parser; collectd helpers come from the configured tree that
 # tools/host-deps.sh builds.
-CD := build/collectd-5.12.1
+CD := build/collectd-5.13.4
 HOST := build/host
 SANITIZE := -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined
 UNIT_CFLAGS := -std=gnu11 -Wall -Wextra $(SANITIZE) -DHAVE_CONFIG_H -Isrc \

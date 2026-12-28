@@ -1,8 +1,8 @@
 diff --git a/utils/collectd/Makefile b/utils/collectd/Makefile
-index 599352d..9989842 100644
+index 500b362..96f1a90 100644
 --- a/utils/collectd/Makefile
 +++ b/utils/collectd/Makefile
-@@ -202,6 +202,7 @@ COLLECTD_PLUGINS_SELECTED:= \
+@@ -206,6 +206,7 @@ COLLECTD_PLUGINS_SELECTED:= \
  	thermal \
  	threshold \
  	ubi \
@@ -10,7 +10,7 @@ index 599352d..9989842 100644
  	unixsock \
  	uptime \
  	users \
-@@ -520,6 +521,7 @@ $(eval $(call BuildPlugin,tcpconns,TCP connection tracking input,tcpconns,))
+@@ -524,6 +525,7 @@ $(eval $(call BuildPlugin,tcpconns,TCP connection tracking input,tcpconns,))
  $(eval $(call BuildPlugin,thermal,system temperatures input,thermal,))
  $(eval $(call BuildPlugin,threshold,Notifications and thresholds,threshold,))
  $(eval $(call BuildPlugin,ubi,Unsorted block images,ubi,@NAND_SUPPORT))
@@ -19,10 +19,10 @@ index 599352d..9989842 100644
  $(eval $(call BuildPlugin,uptime,uptime status input,uptime,))
  $(eval $(call BuildPlugin,users,user logged in status input,users,))
 diff --git a/utils/collectd/files/collectd.init b/utils/collectd/files/collectd.init
-index 1de251c..9438304 100644
+index 23fd084..2b8e910 100644
 --- a/utils/collectd/files/collectd.init
 +++ b/utils/collectd/files/collectd.init
-@@ -461,6 +461,122 @@ process_generic() {
+@@ -666,6 +666,122 @@ process_generic() {
  	}
  }
  
@@ -145,9 +145,9 @@ index 1de251c..9438304 100644
  process_plugins() {
  	local cfg="$1"
  
-@@ -505,6 +621,10 @@ process_plugins() {
+@@ -714,6 +830,10 @@ process_plugins() {
  			CONFIG_STRING=""
- 			process_mqtt
+ 			process_write_homeassistant
  			;;
 +		ubus)
 +			CONFIG_STRING=""
@@ -157,10 +157,10 @@ index 1de251c..9438304 100644
  			CONFIG_STRING=""
  			process_generic "$cfg" "\\t" "/usr/share/collectd/plugin/$cfg.json"
 diff --git a/utils/collectd/files/collectd.uci b/utils/collectd/files/collectd.uci
-index b7db1a2..5577b26 100644
+index be78b4e..2772b36 100644
 --- a/utils/collectd/files/collectd.uci
 +++ b/utils/collectd/files/collectd.uci
-@@ -203,6 +203,33 @@ config globals 'globals'
+@@ -209,6 +209,33 @@ config globals 'globals'
  #	list  Device 'ubi0'
  #	option IgnoreSelected '0'
  

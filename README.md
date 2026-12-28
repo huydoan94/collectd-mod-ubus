@@ -361,11 +361,12 @@ LoadPlugin ubus
 ## Building it yourself
 
 With the SDK of your OpenWrt release and a checkout of `openwrt/packages`
-on the matching branch:
+on the matching branch. `main` follows `openwrt/packages` master (collectd
+5.13); for 25.12 (collectd 5.12), use the tag `v1.0.0`:
 
 ```sh
 git clone -b openwrt-25.12 https://github.com/openwrt/packages.git
-git clone https://github.com/huydoan94/collectd-mod-ubus.git
+git clone -b v1.0.0 https://github.com/huydoan94/collectd-mod-ubus.git
 sh collectd-mod-ubus/tools/gen-patch.sh --any-base \
   --author "Your Name <you@example.org>" packages
 ```

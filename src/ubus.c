@@ -525,9 +525,6 @@ static int value_names_set(const ubus_query_t *q, ubus_value_t *v) {
   return 0;
 }
 
-/* Fills plugin, plugin_instance, type and type_instance of vl for a value
- * matched with the wildcard key (NULL without a wildcard). Sanitising works
- * character by character, so only key needs it here. */
 /* Sets vl's plugin instance for v and the matched keys joined in key (NULL
  * without a wildcard). */
 static void value_plugin_instance(const ubus_value_t *v, const char *key,

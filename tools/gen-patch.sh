@@ -7,7 +7,7 @@
 # CHECKOUT must be a clean openwrt/packages working tree at the commit in
 # openwrt/BASE (with --any-base: at any commit, such as the newest master,
 # as long as openwrt/packages.patch still applies). The script writes
-# utils/collectd/patches/950-add-ubus-plugin.patch (git-am header, the
+# utils/collectd/patches/960-add-ubus-plugin.patch (git-am header, the
 # collectd build glue and the plugin sources, in the form quilt refresh writes) and applies openwrt/packages.patch
 # (Makefile, init handler, UCI examples, plugin JSON). It commits nothing.
 # --signoff adds "Signed-off-by" with the author: only the author passes it.
@@ -42,7 +42,7 @@ base=$(cat "$repo/openwrt/BASE")
 }
 git -C "$checkout" apply --check "$repo/openwrt/packages.patch"
 
-out=$checkout/utils/collectd/patches/950-add-ubus-plugin.patch
+out=$checkout/utils/collectd/patches/960-add-ubus-plugin.patch
 # The plugin's own files, in the order quilt lists them (sorted by path).
 plugin_files="src/ubus.c src/utils/ubus_path/ubus_path.c src/utils/ubus_path/ubus_path.h"
 {

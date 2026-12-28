@@ -2,7 +2,7 @@
 
 The plugin goes upstream as one commit to `openwrt/packages`, changing
 `utils/collectd`: a new subpackage `collectd-mod-ubus`, the plugin as
-`patches/950-add-ubus-plugin.patch`, the UCI handler in `collectd.init` and
+`patches/960-add-ubus-plugin.patch`, the UCI handler in `collectd.init` and
 commented examples in `collectd.uci`. This repository stays the workshop;
 the commit is generated from it.
 
@@ -25,7 +25,7 @@ the commit is generated from it.
      --signoff /path/to/packages
    ```
 
-   This writes the 950 patch and applies `openwrt/packages.patch`. If that
+   This writes the 960 patch and applies `openwrt/packages.patch`. If that
    fails, master changed `utils/collectd`: rebase `openwrt/packages.patch`
    and move `openwrt/BASE` to the new commit.
 4. Bump `PKG_RELEASE` in `utils/collectd/Makefile` (upstream wants it bumped
@@ -48,7 +48,7 @@ To copy into the pull request (adapt the tested list to your own runs):
 > be collected by configuration alone (system info, network.device
 > status, dnsmasq metrics, usteer clients, ...).
 >
-> - `patches/950-add-ubus-plugin.patch`: the plugin (`src/ubus.c` and a
+> - `patches/960-add-ubus-plugin.patch`: the plugin (`src/ubus.c` and a
 >   path parser in `src/utils/ubus_path/`, MIT) and its build glue.
 >   OpenWrt-only, like iwinfo and dhcpleases.
 > - `Makefile`: new collectd-mod-ubus (libubus, libubox, libblobmsg-json).
