@@ -4,9 +4,10 @@
   style check, unit tests (`tests/unit.c`, `tests/unit_path.c`, under
   ASan/UBSan, with a randomized reply test comparing the shared walk with
   single walks), strict build, 5 s of each libFuzzer target, integration
-  tests (host ubusd, `build/fake_object`, collectd; 19 cases, among them a
-  slow object not holding up a fast query and shutdown with a call in
-  flight).
+  tests (host ubusd, `build/fake_object`, collectd; 20 cases, among them a
+  slow object not holding up a fast query, shutdown with a call in
+  flight, and the read list; the host plugin is built with
+  `UBUS_ACL_DIR` set to `build/acl.d`, which the tests fill).
 - `make fuzz` (`FUZZ_SECONDS`, default 60): `tests/fuzz_path.c` (the path
   parser) and `tests/fuzz_reply.c` (any bytes as reply data, read by
   queries with a lookup, marks, several `*`, indexes and a query Path),

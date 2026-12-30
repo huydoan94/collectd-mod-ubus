@@ -1,5 +1,5 @@
 diff --git a/utils/collectd/Makefile b/utils/collectd/Makefile
-index 500b362..96f1a90 100644
+index 500b362..e2a5667 100644
 --- a/utils/collectd/Makefile
 +++ b/utils/collectd/Makefile
 @@ -206,6 +206,7 @@ COLLECTD_PLUGINS_SELECTED:= \
@@ -10,11 +10,31 @@ index 500b362..96f1a90 100644
  	unixsock \
  	uptime \
  	users \
-@@ -524,6 +525,7 @@ $(eval $(call BuildPlugin,tcpconns,TCP connection tracking input,tcpconns,))
+@@ -379,6 +380,7 @@ define BuildPlugin
+   $$(call Package/collectd/Default)
+     TITLE:=$(2) plugin
+     DEPENDS:= collectd $(4)
++    USERID:=$(5)
+   endef
+ 
+   define Package/collectd-mod-$(1)/install
+@@ -393,6 +395,11 @@ define BuildPlugin
+ 		$(INSTALL_DATA) ./files/usr/share/collectd/plugin/$(subst -,_,$(1)).json \
+ 			$$(1)/usr/share/collectd/plugin/$(subst -,_,$(1)).json ; \
+ 	fi
++	if [ -f ./files/usr/share/acl.d/collectd-mod-$(1).json ]; then \
++		$(INSTALL_DIR) $$(1)/usr/share/acl.d ; \
++		$(INSTALL_DATA) ./files/usr/share/acl.d/collectd-mod-$(1).json \
++			$$(1)/usr/share/acl.d/collectd-mod-$(1).json ; \
++	fi
+   endef
+ 
+   $$(eval $$(call BuildPackage,collectd-mod-$(1)))
+@@ -524,6 +531,7 @@ $(eval $(call BuildPlugin,tcpconns,TCP connection tracking input,tcpconns,))
  $(eval $(call BuildPlugin,thermal,system temperatures input,thermal,))
  $(eval $(call BuildPlugin,threshold,Notifications and thresholds,threshold,))
  $(eval $(call BuildPlugin,ubi,Unsorted block images,ubi,@NAND_SUPPORT))
-+$(eval $(call BuildPlugin,ubus,ubus method values input,ubus,+PACKAGE_collectd-mod-ubus:libubus +PACKAGE_collectd-mod-ubus:libubox +PACKAGE_collectd-mod-ubus:libblobmsg-json))
++$(eval $(call BuildPlugin,ubus,ubus method values input,ubus,+PACKAGE_collectd-mod-ubus:libubus +PACKAGE_collectd-mod-ubus:libubox +PACKAGE_collectd-mod-ubus:libblobmsg-json,collectd:collectd))
  $(eval $(call BuildPlugin,unixsock,unix socket output,unixsock,))
  $(eval $(call BuildPlugin,uptime,uptime status input,uptime,))
  $(eval $(call BuildPlugin,users,user logged in status input,users,))

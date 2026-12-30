@@ -3,7 +3,8 @@
 # The tree is collectd 5.13.4 plus OpenWrt's patches (as the package applies
 # them), collectd/build-glue.patch and the plugin sources; autotools come from the
 # OpenWrt SDK in OPENWRT_SDK (default: ../openwrt-sdk/x86-sdk-snapshot next to
-# this repository), used in place. Later runs only rebuild ubus.la, unless the glue or
+# this repository), used in place. The plugin is built to read its ACL files
+# from build/acl.d. Later runs only rebuild ubus.la, unless the glue or
 # the OpenWrt patches changed. Full output: build/host-collectd.log.
 # Usage: sh tools/host-collectd.sh
 set -eu
@@ -80,5 +81,13 @@ for f in src/ubus.c src/utils/ubus_path/ubus_path.c src/utils/ubus_path/ubus_pat
 	cmp -s "$repo/$f" "$tree/$f" || cp "$repo/$f" "$tree/$f"
 done
 echo "host-collectd: make"
-run make -C "$tree" -j"$(nproc)" collectd ubus.la csv.la logfile.la
+# The host plugin reads its ACL files from build/acl.d, which
+# tests/integration.sh fills; make does not track flags, so a plugin built
+# for another directory is built again.
+acl_flag="-DUBUS_ACL_DIR=\\\"$build/acl.d\\\""
+[ "$(cat "$tree/.acl-flag" 2>/dev/null)" = "$acl_flag" ] || {
+	rm -f "$tree/src/ubus.lo" "$tree/ubus.la"
+	echo "$acl_flag" >"$tree/.acl-flag"
+}
+run make -C "$tree" -j"$(nproc)" CPPFLAGS="-I$host/include $acl_flag" collectd ubus.la csv.la logfile.la
 echo "host-collectd: done ($tree)"

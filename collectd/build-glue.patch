@@ -118,7 +118,7 @@
  #	SocketGroup "collectd"
 --- a/src/collectd.conf.pod
 +++ b/src/collectd.conf.pod
-@@ -10074,6 +10074,153 @@ matched.
+@@ -10074,6 +10074,154 @@ matched.
  
  =back
  
@@ -173,9 +173,10 @@
 +
 +=item B<Method> I<Method>
 +
-+The method to call. Required. Methods whose names say they change the system
-+(starting with a verb such as C<set>, C<add>, C<del>, C<reboot>, C<exec>,
-+C<up> or C<down>, or ending in C<_set> or C<_req>) are refused.
++The method to call. Required. Only methods that an ACL file in
++F</usr/share/acl.d> grants to the user C<collectd> are called; a query for
++any other method is refused at start. OpenWrt's package installs such a file
++with common read methods; a further file for the same user allows more.
 +
 +=item B<Args> I<JSON>
 +

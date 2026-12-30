@@ -779,12 +779,79 @@ $q
   </Query>' 'calling system reboot is refused'
 }
 
-all="basic args brackets map shared_call shared_slow slow_others_on_time shutdown_in_flight object_missing object_restart ubusd_restart ubusd_late timeout slow_no_hammer reply_changes object_flapping ubusd_killed_mid_call ubusd_frozen bad_config"
+# The plugin calls only what an ACL file grants to user collectd; the host
+# build reads them from build/acl.d (tools/host-collectd.sh).
+acl_dir=$build/acl.d
+write_acl() {
+	rm -rf "$acl_dir"
+	mkdir -p "$acl_dir"
+	cat >"$acl_dir/it.json" <<'ACL'
+{
+	"user": "collectd",
+	"access": {
+		"test": { "methods": [ "get", "slow" ] },
+		"usteer": { "methods": [ "get" ] },
+		"names": { "methods": [ "get" ] },
+		"nosuch": { "methods": [ "get" ] },
+		"slow*": { "methods": [ "slow" ] }
+	}
+}
+ACL
+	chmod 644 "$acl_dir/it.json"
+}
+
+# Queries run only for calls a trusted ACL file grants to user collectd.
+case_acl() {
+	json reply.json "$system_json"
+	start_ubusd
+	start_object test test "$dir/reply.json"
+	start_object other other "$dir/reply.json"
+	start_object own own "$dir/reply.json"
+	start_object loose loose "$dir/reply.json"
+	# A second file adds an object; one for another user and one that
+	# others can write add nothing.
+	cat >"$acl_dir/own.json" <<'ACL'
+{ "user": "collectd", "access": { "own": { "methods": [ "get" ] } } }
+ACL
+	cat >"$acl_dir/other.json" <<'ACL'
+{ "user": "nobody", "access": { "other": { "methods": [ "get" ] } } }
+ACL
+	cat >"$acl_dir/loose.json" <<'ACL'
+{ "user": "collectd", "access": { "loose": { "methods": [ "get" ] } } }
+ACL
+	chmod 644 "$acl_dir/own.json" "$acl_dir/other.json"
+	chmod 666 "$acl_dir/loose.json"
+	q() { # NAME OBJECT METHOD
+		printf '  <Query "%s">\n    Object "%s"\n    Method "%s"\n' "$1" "$2" "$3"
+		printf '    <Value>\n      Path "uptime"\n      Type "uptime"\n    </Value>\n  </Query>\n'
+	}
+	write_conf "$(q granted test get; q added own get; q otheruser other get
+		q loosefile loose get; q notlisted own slow; q unknown system info)"
+	start_collectd
+	wait_for 10 '[ "$(csv_last added uptime)" = "1234.000000" ]' || fail "no value for the object of the second file"
+	[ "$(csv_last granted uptime)" = "1234.000000" ] || fail "no value for the granted call"
+	for name in otheruser loosefile notlisted unknown; do
+		[ "$(log_count error "query \"$name\": calling .* is refused: no file in $acl_dir grants it to user \"collectd\"")" = 1 ] ||
+			fail "query $name was not refused"
+		[ -z "$(csv_last "$name" uptime)" ] || fail "refused query $name wrote a value"
+	done
+	[ "$(log_count warning "$acl_dir/loose.json is writable by group or others; ignored")" = 1 ] ||
+		fail "no warning for the writable ACL file"
+	start monitor "$host/bin/ubus" -s "$dir/ubus.sock" monitor
+	sleep 3
+	stop monitor
+	grep -q '"method":"get"' "$dir/monitor.out" || fail "monitor saw no call at all"
+	grep -q '"method":"slow"' "$dir/monitor.out" && fail "a refused method was called"
+	write_acl
+}
+
+all="acl basic args brackets map shared_call shared_slow slow_others_on_time shutdown_in_flight object_missing object_restart ubusd_restart ubusd_late timeout slow_no_hammer reply_changes object_flapping ubusd_killed_mid_call ubusd_frozen bad_config"
 [ ! -x "$tree/collectd" ] || [ ! -f "$tree/.libs/ubus.so" ] && {
 	echo "integration: CANNOT TEST: build with tools/host-collectd.sh first"
 	exit 1
 }
 trap 'stop_all' 0 INT TERM
+write_acl
 for case in ${*:-$all}; do
 	dir=$build/it/$case
 	rm -rf "$dir"

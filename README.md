@@ -231,13 +231,43 @@ list value 'connected gauge connected_ms'
 
 The series names do not change.
 
+## Which calls are allowed
+
+The plugin calls only the methods on its read list,
+`/usr/share/acl.d/collectd-mod-ubus.json`. It is a ubus ACL file for the
+user `collectd`, which the package creates, and covers the examples
+(`system info`, `network.device status`, `dnsmasq metrics`, usteer's and
+hostapd's client lists and a few more). A query for any other method is
+skipped at start with "calling OBJECT METHOD is refused".
+
+To allow another method that only reads, add a file of your own next to
+it; a package update replaces the shipped one:
+
+```sh
+cat > /usr/share/acl.d/collectd-local.json <<'EOF'
+{
+	"user": "collectd",
+	"access": {
+		"hwinfo": { "methods": [ "temps" ] }
+	}
+}
+EOF
+echo /usr/share/acl.d/collectd-local.json >> /etc/sysupgrade.conf
+/etc/init.d/collectd restart
+```
+
+The file must belong to root and be writable by root only, or it is
+ignored with a warning. An object name may end in `*` to cover every
+object starting with it (`"hostapd.*"`). The line for `sysupgrade.conf`
+keeps the file over a firmware upgrade.
+
 ## Numbers no service offers yet
 
 Any ubus object works, including one you publish yourself. A small rpcd
 ucode script in `/usr/share/rpcd/ucode/` can read a file or a command and
 answer with the numbers (for example CPU temperatures per thermal zone);
-after `service rpcd reload` it is a ubus object like any other, and a
-query collects it. The plugin needs nothing extra for this.
+after `service rpcd reload` it is a ubus object like any other. Allow its
+method as shown above, and a query collects it.
 
 ## If something goes wrong
 
@@ -255,6 +285,8 @@ rather than every few seconds:
   interval.
 - **A reply changes after an update:** numbers that are missing or no
   longer numbers are skipped; the others keep coming.
+- **"calling OBJECT METHOD is refused":** the method is not on the read
+  list; see "Which calls are allowed".
 - **A mistake in the configuration:** an error in the log names the query
   and the problem (with the position in the path). That query is skipped;
   the others run.
@@ -351,12 +383,12 @@ LoadPlugin ubus
 - One thread of the plugin sends every call when it is due and records
   each answer when it arrives; collectd's own read threads never wait on
   ubus.
-- The plugin only reads. A query whose method looks like it changes the
-  system (a name starting with a verb such as `set`, `add`, `del`,
-  `reboot`, `exec`, `up` or `down`, or ending in `_set` or `_req`) is
-  skipped at start with "calling OBJECT METHOD is refused". This guards
-  against mistakes; the list is not complete, and collectd runs as root,
-  so treat write access to its configuration like root.
+- The plugin only reads: it calls a method only if an ACL file in
+  `/usr/share/acl.d` grants it to the user `collectd` (see "Which calls
+  are allowed"), and reads those files when collectd starts. ubus applies
+  its ACLs to every user but root, and collectd runs as root, so the
+  plugin checks them itself; should collectd run as its own user one day,
+  ubus enforces the same files.
 
 ## Building it yourself
 

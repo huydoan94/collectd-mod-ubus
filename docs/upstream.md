@@ -62,8 +62,10 @@ To copy into the pull request (adapt the tested list to your own runs):
 > `luci-rpc getHostHints`: `option path '*.*{names.name}'`. Queries asking
 > the same call share it; a slow object gets at most one call in flight
 > and holds up only its own queries (one thread of the plugin sends the
-> calls and dispatches each reply when it arrives). Methods that change
-> the system (set, reboot, exec, ...) are refused at start.
+> calls and dispatches each reply when it arrives). Only methods on a
+> read list are called: the package installs it as a ubusd ACL file for
+> the user `collectd`, `/usr/share/acl.d/collectd-mod-ubus.json`, and a
+> further file for that user allows more.
 >
 > ```
 > config plugin 'ubus'

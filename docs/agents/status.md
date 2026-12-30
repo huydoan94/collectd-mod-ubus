@@ -21,11 +21,14 @@ maintainer's.
   `network.device status` with a `*` path, and a second one collects
   usteer `connected_clients` with `*.*` paths (signal, BTM capability and
   status of every client on both radios), sent to a metrics store.
-- Back to all-C (2026-12-14), with one ubus thread, refusal of calls
-  that change the system, reused lookup tables and names made once per
+- Back to all-C (2026-12-14), with one ubus thread, reused lookup tables and names made once per
   key: host `make check` (unit, fuzzing, 19 integration cases) only; not
   yet built in the SDK or run on a VM or router. Real-hardware results
   above are for 0.1/0.2 builds.
+- Read list (2026-12-29, after the upstream review asked for a defined
+  list instead of the exclusions): ubusd ACL files for the user
+  `collectd`; host `make check` (unit, 20 integration cases) only; not
+  yet built in the SDK or run on a VM or router.
 - Cost: on the host, the reply path for 300 Wi-Fi clients with a lookup
   and three values each takes about 0.2 ms per reply (`make bench`; about
   0.36 ms before the per-reply work was cut). 0.2.4 measured on a filogic

@@ -37,6 +37,7 @@
 #include <libubox/blobmsg_json.h>
 #include <libubus.h>
 
+#include <glob.h>
 #include <poll.h>
 
 /* One entry of a lookup table: a key the lookup path's "*" matched and the
@@ -1006,40 +1007,118 @@ static int value_build(const ubus_query_t *q, const ubus_path_t *root,
   return 0;
 }
 
-/* Whether calling method of object may change the system, by its name: a
- * verb, then "_", an upper-case letter or the end (set_config, setPassword,
- * reboot), or an action suffix (rrm_nr_set, link_measurement_req). Known
- * verbs only: a guard against configuration mistakes, not a complete list. */
-static bool call_refused(const char *object, const char *method) {
-  static const char *const verbs[] = {
-      "set",     "unset",       "add",     "del",     "delete",
-      "remove",  "rename",      "order",   "update",  "reload",
-      "restart", "reconfigure", "start",   "stop",    "kill",
-      "signal",  "exec",        "write",   "commit",  "apply",
-      "confirm", "rollback",    "revert",  "reboot",  "sysupgrade",
-      "switch",  "create",      "destroy", "grant",   "revoke",
-      "login",   "logout",      "notify",  "wps",     "bss_transition",
-      "event",   "init",        "up",      "down",    "renew",
-      "flush",   "clear",       "reset",   "trigger", "scan",
-      "prepare", "watchdog",
-  };
-  static const char *const suffixes[] = {"_set", "_req", "_request"};
-  size_t len = strlen(method);
+/* Where ubusd reads its ACL files, and the user whose grants are the
+ * plugin's read list: {"user": "collectd", "access": {OBJECT: {"methods":
+ * [METHOD, ...]}}}. ubusd applies ACLs to non-root callers only, so while
+ * collectd runs as root the plugin holds its queries to these files
+ * itself. */
+#ifndef UBUS_ACL_DIR
+#define UBUS_ACL_DIR "/usr/share/acl.d"
+#endif
+#define UBUS_ACL_USER "collectd"
 
-  for (size_t i = 0; i < STATIC_ARRAY_SIZE(verbs); i++) {
-    size_t n = strlen(verbs[i]);
-    if (strncmp(method, verbs[i], n) != 0)
+/* The "access" entries of every ACL file for UBUS_ACL_USER, each an object
+ * name with its {"methods": [...]}; filled by acl_load() and used at init
+ * only. */
+static struct blob_buf acl;
+
+/* Whether an ACL file can be trusted: a regular file of root, or of the
+ * user collectd runs as, that no one else can write. */
+static bool acl_file_trusted(const char *path) {
+  struct stat st;
+
+  if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+    return false;
+  if (st.st_uid != 0 && st.st_uid != geteuid()) {
+    WARNING("ubus plugin: %s is not owned by root; ignored", path);
+    return false;
+  }
+  if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+    WARNING("ubus plugin: %s is writable by group or others; ignored", path);
+    return false;
+  }
+  return true;
+}
+
+/* Adds the access entries of one ACL file, if it is for UBUS_ACL_USER. */
+static void acl_file_add(const char *path) {
+  enum { FILE_USER, FILE_ACCESS, FILE_MAX };
+  static const struct blobmsg_policy policy[FILE_MAX] = {
+      [FILE_USER] = {.name = "user", .type = BLOBMSG_TYPE_STRING},
+      [FILE_ACCESS] = {.name = "access", .type = BLOBMSG_TYPE_TABLE},
+  };
+  struct blob_attr *tb[FILE_MAX], *entry;
+  struct blob_buf file = {0};
+  size_t rem;
+
+  blob_buf_init(&file, 0);
+  if (!blobmsg_add_json_from_file(&file, path)) {
+    WARNING("ubus plugin: cannot parse %s; ignored", path);
+    blob_buf_free(&file);
+    return;
+  }
+  blobmsg_parse(policy, FILE_MAX, tb, blob_data(file.head),
+                (unsigned int)blob_len(file.head));
+  if (tb[FILE_USER] != NULL && tb[FILE_ACCESS] != NULL &&
+      strcmp(blobmsg_get_string(tb[FILE_USER]), UBUS_ACL_USER) == 0) {
+    blobmsg_for_each_attr(entry, tb[FILE_ACCESS], rem) {
+      if (blobmsg_type(entry) == BLOBMSG_TYPE_TABLE &&
+          blobmsg_add_blob(&acl, entry) != 0)
+        ERROR("ubus plugin: out of memory");
+    }
+  }
+  blob_buf_free(&file);
+}
+
+/* Reads the ACL files in dir into acl. */
+static void acl_load(const char *dir) {
+  char pattern[PATH_MAX];
+  glob_t found;
+
+  blob_buf_init(&acl, 0);
+  snprintf(pattern, sizeof(pattern), "%s/*.json", dir);
+  if (glob(pattern, GLOB_NOESCAPE, NULL, &found) != 0)
+    return;
+  for (size_t i = 0; i < found.gl_pathc; i++) {
+    if (acl_file_trusted(found.gl_pathv[i]))
+      acl_file_add(found.gl_pathv[i]);
+  }
+  globfree(&found);
+}
+
+/* Whether an ACL object name covers object, as ubusd matches them: the
+ * same name, or, for a name ending in "*", the same start. */
+static bool acl_object_matches(const char *name, const char *object) {
+  size_t len = strlen(name);
+
+  if (len > 0 && name[len - 1] == '*')
+    return strncmp(object, name, len - 1) == 0;
+  return strcmp(object, name) == 0;
+}
+
+/* Whether an ACL file grants calling method of object; a method "*"
+ * grants every method, as in ubusd. */
+static bool acl_allows(const char *object, const char *method) {
+  static const struct blobmsg_policy policy = {.name = "methods",
+                                               .type = BLOBMSG_TYPE_ARRAY};
+  struct blob_attr *entry, *methods, *granted;
+  size_t rem, methods_rem;
+
+  blob_for_each_attr(entry, acl.head, rem) {
+    if (!acl_object_matches(blobmsg_name(entry), object))
       continue;
-    char next = method[n];
-    if (next == '\0' || next == '_' || (next >= 'A' && next <= 'Z'))
-      return true;
+    blobmsg_parse(&policy, 1, &methods, blobmsg_data(entry),
+                  (unsigned int)blobmsg_data_len(entry));
+    blobmsg_for_each_attr(granted, methods, methods_rem) {
+      if (blobmsg_type(granted) != BLOBMSG_TYPE_STRING)
+        continue;
+      const char *name = blobmsg_get_string(granted);
+
+      if (strcmp(name, method) == 0 || strcmp(name, "*") == 0)
+        return true;
+    }
   }
-  for (size_t i = 0; i < STATIC_ARRAY_SIZE(suffixes); i++) {
-    size_t n = strlen(suffixes[i]);
-    if (len >= n && strcmp(method + len - n, suffixes[i]) == 0)
-      return true;
-  }
-  return strcmp(object, "service") == 0 && strcmp(method, "state") == 0;
+  return false;
 }
 
 /* Parses a <Query> block and adds it to queries. An invalid query is
@@ -1094,12 +1173,6 @@ static int query_config(oconfig_item_t *ci) {
   }
   if (status == 0 && q->method == NULL) {
     ERROR("ubus plugin: query \"%s\" needs a Method", q->name);
-    status = -1;
-  }
-  if (status == 0 && call_refused(q->object, q->method)) {
-    ERROR("ubus plugin: query \"%s\": calling %s %s is refused: it may "
-          "change the system; the ubus plugin only reads",
-          q->name, q->object, q->method);
     status = -1;
   }
   if (status == 0 && q->values_num == 0) {
@@ -1547,10 +1620,33 @@ static void *ubus_thread_main(void *arg) {
   return NULL;
 }
 
+/* Drops the queries whose call no ACL file in dir grants. */
+static void queries_drop_refused(const char *dir) {
+  size_t kept = 0;
+
+  acl_load(dir);
+  for (size_t i = 0; i < queries_num; i++) {
+    ubus_query_t *q = queries[i];
+
+    if (acl_allows(q->object, q->method)) {
+      queries[kept++] = q;
+      continue;
+    }
+    ERROR("ubus plugin: query \"%s\": calling %s %s is refused: no file in "
+          "%s grants it to user \"" UBUS_ACL_USER "\"",
+          q->name, q->object, q->method, dir);
+    ERROR("ubus plugin: query \"%s\" ignored", q->name);
+    query_free(q);
+  }
+  queries_num = kept;
+  blob_buf_free(&acl);
+}
+
 static int ubus_plugin_init(void) {
   if (conf_failed)
     return -1;
 
+  queries_drop_refused(UBUS_ACL_DIR);
   for (size_t i = 0; i < queries_num; i++) {
     ubus_query_t *q = queries[i];
 

@@ -9,7 +9,9 @@
 # as long as openwrt/packages.patch still applies). The script writes
 # utils/collectd/patches/960-add-ubus-plugin.patch (git-am header, the
 # collectd build glue and the plugin sources, in the form quilt refresh writes) and applies openwrt/packages.patch
-# (Makefile, init handler, UCI examples, plugin JSON). It commits nothing.
+# (Makefile, init handler, UCI examples, plugin JSON) and copies the ACL file
+# openwrt/acl.d/collectd-mod-ubus.json to files/usr/share/acl.d/. It commits
+# nothing.
 # --signoff adds "Signed-off-by" with the author: only the author passes it.
 set -eu
 
@@ -66,4 +68,7 @@ plugin_files="src/ubus.c src/utils/ubus_path/ubus_path.c src/utils/ubus_path/ubu
 } >"$out"
 
 git -C "$checkout" apply "$repo/openwrt/packages.patch"
-echo "gen-patch: wrote ${out#"$checkout"/} and applied openwrt/packages.patch"
+# The read list: the ubus methods the plugin may call, as a ubusd ACL file.
+mkdir -p "$checkout/utils/collectd/files/usr/share/acl.d"
+cp "$repo/openwrt/acl.d/collectd-mod-ubus.json" "$checkout/utils/collectd/files/usr/share/acl.d/"
+echo "gen-patch: wrote ${out#"$checkout"/}, applied openwrt/packages.patch and copied the ACL file"

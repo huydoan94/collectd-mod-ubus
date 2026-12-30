@@ -46,9 +46,17 @@ its lexer), dot labels taking any character but `.`, `[` and `{`.
   ubusd answers it itself. Reconnect at most once per second. Requests are
   aborted before reuse, before a reconnect and at shutdown; shutdown wakes
   the thread through the pipe and joins it.
-- Queries whose method looks like it changes the system are dropped at
-  config (`call_refused()`: verb prefixes, `_set`/`_req`/`_request`,
-  `service state`): a guard against mistakes, not a security boundary.
+- Read list: at init, queries whose call no ACL file grants are dropped
+  (`queries_drop_refused()`). The files are ubusd's (`/usr/share/acl.d`,
+  `UBUS_ACL_DIR`), read with `blobmsg_add_json_from_file()`: entries for
+  the user `collectd`, object names matched as ubusd does (`*` at the end
+  for a prefix, method `*` for all), from files of root (or of the user
+  collectd runs as) that no one else can write. ubusd exempts root, so
+  the plugin checks; the method names are in no C code. The shipped list
+  is `openwrt/acl.d/collectd-mod-ubus.json`, which `tools/gen-patch.sh`
+  copies into the package; `packages.patch` installs it and creates the
+  user (`BuildPlugin`'s fifth argument).
 - `collectd/build-glue.patch`: autotools, conf and pod changes in collectd's
   tree. `openwrt/packages.patch`: `utils/collectd` Makefile, init handler
-  (`process_ubus`), UCI examples, `ubus.json`.
+  (`process_ubus`), UCI examples, `ubus.json`, the ACL file's install and
+  the `collectd` user.

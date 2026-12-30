@@ -320,90 +320,196 @@ static void args_invalid(void) {
   }
 }
 
-/* Reads collectors use are allowed; calls that change the system are not. */
-static void refused_calls(void) {
+/* Writes an ACL file into dir with the given mode. */
+static void acl_write(const char *dir, const char *name, mode_t mode,
+                      const char *json) {
+  char path[PATH_MAX];
+  snprintf(path, sizeof(path), "%s/%s", dir, name);
+  FILE *f = fopen(path, "w");
+  EXPECT(f != NULL);
+  if (f == NULL)
+    return;
+  fputs(json, f);
+  fclose(f);
+  EXPECT(chmod(path, mode) == 0);
+}
+
+/* Removes dir and the files in it. */
+static void acl_dir_remove(const char *dir) {
+  char pattern[PATH_MAX];
+  glob_t found;
+
+  snprintf(pattern, sizeof(pattern), "%s/*", dir);
+  if (glob(pattern, 0, NULL, &found) == 0) {
+    for (size_t i = 0; i < found.gl_pathc; i++)
+      unlink(found.gl_pathv[i]);
+    globfree(&found);
+  }
+  rmdir(dir);
+}
+
+/* Only what an ACL file for user collectd grants is allowed; object names
+ * ending in "*" and the method "*" match as in ubusd. */
+static void acl_grants(void) {
+  char dir[] = "build/unit-acl-XXXXXX";
+  EXPECT(mkdtemp(dir) != NULL);
+
+  acl_write(dir, "a.json", 0644,
+            "{\"user\": \"collectd\", \"access\": {"
+            "\"system\": {\"methods\": [\"info\", \"board\"]},"
+            "\"network.interface.*\": {\"methods\": [\"status\"]},"
+            "\"own\": {\"methods\": [\"*\"]},"
+            "\"odd\": {\"methods\": [1, {\"x\": 1}, \"get\"]},"
+            "\"nomethods\": {\"tags\": [\"x\"]},"
+            "\"notatable\": \"info\"}}");
+  /* A second file for the same user adds to the first. */
+  acl_write(dir, "b.json", 0600,
+            "{\"user\": \"collectd\", \"access\": {"
+            "\"system\": {\"methods\": [\"uptime\"]},"
+            "\"custom-stats\": {\"methods\": [\"peers\"]}}}");
+  /* Not read: another user's file, a group's, one others can write, one
+   * that is not JSON, one without the .json suffix. */
+  acl_write(dir, "other.json", 0644,
+            "{\"user\": \"odhcpd\", \"access\": {"
+            "\"service\": {\"methods\": [\"event\"]}}}");
+  acl_write(dir, "group.json", 0644,
+            "{\"group\": \"collectd\", \"access\": {"
+            "\"bygroup\": {\"methods\": [\"get\"]}}}");
+  acl_write(dir, "writable.json", 0664,
+            "{\"user\": \"collectd\", \"access\": {"
+            "\"groupwritable\": {\"methods\": [\"get\"]}}}");
+  acl_write(dir, "world.json", 0646,
+            "{\"user\": \"collectd\", \"access\": {"
+            "\"worldwritable\": {\"methods\": [\"get\"]}}}");
+  acl_write(dir, "broken.json", 0644, "{\"user\": \"collectd\", \"access\"");
+  acl_write(dir, "nosuffix", 0644,
+            "{\"user\": \"collectd\", \"access\": {"
+            "\"nosuffix\": {\"methods\": [\"get\"]}}}");
+
+  stub_reset();
+  acl_load(dir);
+  EXPECT(stub_log_counts[LOG_WARNING] == 3); /* writable, world, broken */
+
   static const char *const allowed[][2] = {
       {"system", "info"},
       {"system", "board"},
+      {"system", "uptime"},
+      {"network.interface.wan", "status"},
+      {"network.interface.", "status"},
+      {"own", "anything"},
+      {"own", "reboot"},
+      {"odd", "get"},
+      {"custom-stats", "peers"},
+  };
+  static const char *const refused[][2] = {
+      {"system", "reboot"},
+      {"system", "infos"},
+      {"system", "inf"},
+      {"system", ""},
+      {"system", "*"},
+      {"systemx", "info"},
+      {"syste", "info"},
+      {"", "info"},
+      {"network.interface", "status"},
+      {"network.interface.wan", "up"},
+      {"network.device", "status"},
+      {"odd", "x"},
+      {"nomethods", "x"},
+      {"notatable", "info"},
+      {"service", "event"},
+      {"bygroup", "get"},
+      {"groupwritable", "get"},
+      {"worldwritable", "get"},
+      {"nosuffix", "get"},
+      {"file", "exec"},
+  };
+  for (size_t i = 0; i < STATIC_ARRAY_SIZE(allowed); i++) {
+    if (!acl_allows(allowed[i][0], allowed[i][1]))
+      fprintf(stderr, "acl_grants: refused %s %s\n", allowed[i][0],
+              allowed[i][1]);
+    EXPECT(acl_allows(allowed[i][0], allowed[i][1]));
+  }
+  for (size_t i = 0; i < STATIC_ARRAY_SIZE(refused); i++) {
+    if (acl_allows(refused[i][0], refused[i][1]))
+      fprintf(stderr, "acl_grants: allowed %s %s\n", refused[i][0],
+              refused[i][1]);
+    EXPECT(!acl_allows(refused[i][0], refused[i][1]));
+  }
+  blob_buf_free(&acl);
+  acl_dir_remove(dir);
+}
+
+/* Without a directory, or without a file in it, nothing is allowed. */
+static void acl_missing(void) {
+  char dir[] = "build/unit-acl-XXXXXX";
+  EXPECT(mkdtemp(dir) != NULL);
+
+  acl_load(dir);
+  EXPECT(!acl_allows("system", "info"));
+  blob_buf_free(&acl);
+  acl_dir_remove(dir);
+
+  acl_load(dir);
+  EXPECT(!acl_allows("system", "info"));
+  blob_buf_free(&acl);
+}
+
+/* The list the package ships grants what the examples and the README
+ * call, and nothing that changes the system. */
+static void acl_shipped(void) {
+  char dir[] = "build/unit-acl-XXXXXX";
+  char json[8192];
+  EXPECT(mkdtemp(dir) != NULL);
+
+  FILE *f = fopen("openwrt/acl.d/collectd-mod-ubus.json", "r");
+  EXPECT(f != NULL);
+  if (f == NULL)
+    return;
+  size_t len = fread(json, 1, sizeof(json) - 1, f);
+  EXPECT(feof(f));
+  fclose(f);
+  json[len] = '\0';
+  acl_write(dir, "collectd-mod-ubus.json", 0644, json);
+
+  stub_reset();
+  acl_load(dir);
+  EXPECT(stub_log_counts[LOG_WARNING] == 0);
+  static const char *const allowed[][2] = {
+      {"system", "info"},
       {"network.device", "status"},
       {"network.interface.wan", "status"},
       {"network.interface", "dump"},
-      {"network.wireless", "status"},
       {"dnsmasq", "metrics"},
       {"usteer", "connected_clients"},
-      {"usteer", "get_clients"},
+      {"usteer", "local_info"},
       {"hostapd.phy0-ap0", "get_clients"},
-      {"hostapd.phy0-ap0", "get_status"},
-      {"iwinfo", "assoclist"},
-      {"iwinfo", "survey"},
       {"luci-rpc", "getHostHints"},
-      {"luci", "getVersion"},
-      {"uci", "get"},
-      {"uci", "state"},
-      {"rc", "list"},
-      {"service", "list"},
-      {"file", "stat"},
-      {"hwinfo", "temps"},
-      {"x", "settings"},
-      {"x", "uptime"},
-      {"x", "addresses"},
-      {"x", "download_stats"},
-      {"x", "stats"},
-      {"x", "requests"},
-      {"x", "s"},
-      {"x", ""},
   };
   static const char *const refused[][2] = {
       {"system", "reboot"},
       {"system", "sysupgrade"},
-      {"system", "signal"},
-      {"system", "watchdog"},
       {"file", "exec"},
-      {"file", "write"},
-      {"file", "remove"},
-      {"rc", "init"},
-      {"service", "set"},
-      {"service", "delete"},
-      {"service", "state"},
-      {"uci", "set"},
-      {"uci", "commit"},
-      {"uci", "apply"},
-      {"uci", "rollback"},
-      {"session", "create"},
-      {"session", "grant"},
+      {"rpc-sys", "upgrade_start"},
       {"session", "login"},
-      {"network", "restart"},
-      {"network", "add_host_route"},
-      {"network.interface.wan", "up"},
+      {"uci", "set"},
+      {"uci", "get"},
+      {"service", "event"},
       {"network.interface.wan", "down"},
-      {"network.interface.wan", "renew"},
-      {"network.device", "set_state"},
-      {"network.wireless", "reconfigure"},
       {"hostapd.phy0-ap0", "del_client"},
-      {"hostapd.phy0-ap0", "bss_transition_request"},
-      {"hostapd.phy0-ap0", "switch_chan"},
-      {"hostapd.phy0-ap0", "rrm_nr_set"},
-      {"hostapd.phy0-ap0", "link_measurement_req"},
-      {"hostapd.phy0-ap0", "wps_start"},
-      {"luci", "setPassword"},
-      {"luci", "setInitAction"},
-      {"log", "write"},
       {"usteer", "set_config"},
       {"iwinfo", "scan"},
+      {"custom-stats", "peers"},
   };
-
   for (size_t i = 0; i < STATIC_ARRAY_SIZE(allowed); i++) {
-    if (call_refused(allowed[i][0], allowed[i][1]))
-      fprintf(stderr, "refused_calls: refused %s %s\n", allowed[i][0],
+    if (!acl_allows(allowed[i][0], allowed[i][1]))
+      fprintf(stderr, "acl_shipped: refused %s %s\n", allowed[i][0],
               allowed[i][1]);
-    EXPECT(!call_refused(allowed[i][0], allowed[i][1]));
+    EXPECT(acl_allows(allowed[i][0], allowed[i][1]));
   }
-  for (size_t i = 0; i < STATIC_ARRAY_SIZE(refused); i++) {
-    if (!call_refused(refused[i][0], refused[i][1]))
-      fprintf(stderr, "refused_calls: allowed %s %s\n", refused[i][0],
-              refused[i][1]);
-    EXPECT(call_refused(refused[i][0], refused[i][1]));
-  }
+  for (size_t i = 0; i < STATIC_ARRAY_SIZE(refused); i++)
+    EXPECT(!acl_allows(refused[i][0], refused[i][1]));
+  blob_buf_free(&acl);
+  acl_dir_remove(dir);
 }
 
 /* Adds a value to q; the strings stay owned by the caller's literals until
@@ -1326,7 +1432,9 @@ int main(void) {
   sanitize_long_and_odd_keys();
   args_valid();
   args_invalid();
-  refused_calls();
+  acl_grants();
+  acl_missing();
+  acl_shipped();
   dup_detect();
   dispatch_reply();
   dispatch_counter_skips_negative();

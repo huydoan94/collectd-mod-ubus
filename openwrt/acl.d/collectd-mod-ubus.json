@@ -1,0 +1,69 @@
+{
+	"user": "collectd",
+	"access": {
+		"system": {
+			"methods": [
+				"board",
+				"info"
+			]
+		},
+		"network.device": {
+			"methods": [
+				"status"
+			]
+		},
+		"network.interface": {
+			"methods": [
+				"dump",
+				"status"
+			]
+		},
+		"network.interface.*": {
+			"methods": [
+				"status"
+			]
+		},
+		"network.wireless": {
+			"methods": [
+				"status"
+			]
+		},
+		"dnsmasq": {
+			"methods": [
+				"metrics"
+			]
+		},
+		"dnsmasq.*": {
+			"methods": [
+				"metrics"
+			]
+		},
+		"hostapd.*": {
+			"methods": [
+				"get_clients",
+				"get_status"
+			]
+		},
+		"iwinfo": {
+			"methods": [
+				"assoclist",
+				"info"
+			]
+		},
+		"usteer": {
+			"methods": [
+				"connected_clients",
+				"local_info",
+				"remote_info"
+			]
+		},
+		"luci-rpc": {
+			"methods": [
+				"getDHCPLeases",
+				"getHostHints",
+				"getNetworkDevices",
+				"getWirelessDevices"
+			]
+		}
+	}
+}
