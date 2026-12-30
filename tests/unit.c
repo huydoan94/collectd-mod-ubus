@@ -499,6 +499,9 @@ static void acl_shipped(void) {
       {"usteer", "set_config"},
       {"iwinfo", "scan"},
       {"custom-stats", "peers"},
+      /* Their replies hold the Wi-Fi keys. */
+      {"network.wireless", "status"},
+      {"luci-rpc", "getWirelessDevices"},
   };
   for (size_t i = 0; i < STATIC_ARRAY_SIZE(allowed); i++) {
     if (!acl_allows(allowed[i][0], allowed[i][1]))

@@ -238,7 +238,10 @@ The plugin calls only the methods on its read list,
 user `collectd`, which the package creates, and covers the examples
 (`system info`, `network.device status`, `dnsmasq metrics`, usteer's and
 hostapd's client lists and a few more). A query for any other method is
-skipped at start with "calling OBJECT METHOD is refused".
+skipped at start with "calling OBJECT METHOD is refused". The list leaves
+out calls whose replies hold secrets, such as `network.wireless status`
+(the Wi-Fi keys): the file also lets programs running as `collectd` make
+these calls.
 
 To allow another method that only reads, add a file of your own next to
 it; a package update replaces the shipped one:

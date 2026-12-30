@@ -23,11 +23,6 @@
 				"status"
 			]
 		},
-		"network.wireless": {
-			"methods": [
-				"status"
-			]
-		},
 		"dnsmasq": {
 			"methods": [
 				"metrics"
@@ -61,8 +56,7 @@
 			"methods": [
 				"getDHCPLeases",
 				"getHostHints",
-				"getNetworkDevices",
-				"getWirelessDevices"
+				"getNetworkDevices"
 			]
 		}
 	}
