@@ -516,6 +516,11 @@ static void acl_shipped(void) {
       {"luci", "setPassword"},
       {"luci.wireguard", "generateKeyPair"},
       {"luci.yggdrasil", "generateKeyPair"},
+      /* An argument names a file or socket that a root process then
+       * opens. */
+      {"lxc", "info"},
+      {"luci", "getRealtimeStats"},
+      {"luci.yggdrasil", "getPeers"},
       /* Their replies may hold secrets. */
       {"service", "list"},
       {"luci", "getProcessList"},

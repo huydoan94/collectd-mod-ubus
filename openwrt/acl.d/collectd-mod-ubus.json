@@ -154,7 +154,6 @@
 		},
 		"lxc": {
 			"methods": [
-				"info",
 				"list"
 			]
 		},
@@ -185,7 +184,6 @@
 				"getLEDs",
 				"getMountPoints",
 				"getOdhcp6cStats",
-				"getRealtimeStats",
 				"getSwconfigFeatures",
 				"getSwconfigPortState",
 				"getTimezones",
@@ -230,11 +228,6 @@
 		"luci.wireguard": {
 			"methods": [
 				"getWgInstances"
-			]
-		},
-		"luci.yggdrasil": {
-			"methods": [
-				"getPeers"
 			]
 		}
 	}
