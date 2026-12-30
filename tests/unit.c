@@ -458,7 +458,7 @@ static void acl_missing(void) {
  * call, and nothing that changes the system. */
 static void acl_shipped(void) {
   char dir[] = "build/unit-acl-XXXXXX";
-  char json[8192];
+  char json[32768];
   EXPECT(mkdtemp(dir) != NULL);
 
   FILE *f = fopen("openwrt/acl.d/collectd-mod-ubus.json", "r");
@@ -483,9 +483,46 @@ static void acl_shipped(void) {
       {"usteer", "connected_clients"},
       {"usteer", "local_info"},
       {"hostapd.phy0-ap0", "get_clients"},
+      {"hostapd", "status"},
       {"luci-rpc", "getHostHints"},
+      {"dhcp", "ipv4leases"},
+      {"odhcp6c.eth0", "get_statistics"},
+      {"iwinfo", "survey"},
+      {"wireguard", "status"},
+      {"luci.wireguard", "getWgInstances"},
+      {"luci", "getMountPoints"},
+      {"mwan3", "status"},
+      {"dsl", "metrics"},
   };
   static const char *const refused[][2] = {
+      /* Change something, or do so with the right arguments. */
+      {"system", "watchdog"},
+      {"network", "restart"},
+      {"network.device", "set_state"},
+      {"dhcp", "add_lease"},
+      {"odhcp6c.eth0", "reset_statistics"},
+      {"dnsmasq", "delete_lease"},
+      {"hostapd", "config_set"},
+      {"hostapd.phy0-ap0", "rrm_nr_list"},
+      {"hostapd.phy0-ap0", "wps_start"},
+      {"hostapd-auth", "status"},
+      {"wpa_supplicant", "config_set"},
+      {"qosify", "get_stats"},
+      {"rc", "init"},
+      {"rpc-sys", "reboot"},
+      {"block", "umount"},
+      {"lxc", "stop"},
+      {"wireguard", "genkey"},
+      {"luci", "setPassword"},
+      {"luci.wireguard", "generateKeyPair"},
+      {"luci.yggdrasil", "generateKeyPair"},
+      /* Their replies may hold secrets. */
+      {"service", "list"},
+      {"luci", "getProcessList"},
+      {"luci-rpc", "getBoardJSON"},
+      {"log", "read"},
+      {"keepalived", "dump"},
+      {"modemmanager", "dump"},
       {"system", "reboot"},
       {"system", "sysupgrade"},
       {"file", "exec"},

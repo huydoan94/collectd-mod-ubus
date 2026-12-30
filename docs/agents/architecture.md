@@ -53,7 +53,9 @@ its lexer), dot labels taking any character but `.`, `[` and `{`.
   for a prefix, method `*` for all), from files of root (or of the user
   collectd runs as) that no one else can write. ubusd exempts root, so
   the plugin checks; the method names are in no C code. The shipped list
-  is `openwrt/acl.d/collectd-mod-ubus.json`, which `tools/gen-patch.sh`
+  is `openwrt/acl.d/collectd-mod-ubus.json` (a method goes in only after
+  its handler was read: no change of state with any arguments, no secrets
+  in the reply; `tests/unit.c` names ones left out), which `tools/gen-patch.sh`
   copies into the package; `packages.patch` installs it and creates the
   user (`BuildPlugin`'s fifth argument).
 - `collectd/build-glue.patch`: autotools, conf and pod changes in collectd's

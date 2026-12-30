@@ -235,13 +235,18 @@ The series names do not change.
 
 The plugin calls only the methods on its read list,
 `/usr/share/acl.d/collectd-mod-ubus.json`. It is a ubus ACL file for the
-user `collectd`, which the package creates, and covers the examples
-(`system info`, `network.device status`, `dnsmasq metrics`, usteer's and
-hostapd's client lists and a few more). A query for any other method is
-skipped at start with "calling OBJECT METHOD is refused". The list leaves
-out calls whose replies hold secrets, such as `network.wireless status`
-(the Wi-Fi keys): the file also lets programs running as `collectd` make
-these calls.
+user `collectd`, which the package creates. It lists the read methods of
+36 objects from OpenWrt, its packages feed and LuCI, among them `system`,
+`network.device`, `network.interface`, `dhcp`, `dnsmasq`, `hostapd`,
+`iwinfo`, `usteer`, `wireguard`, `mwan3`, `dsl`, `luci` and `luci-rpc`;
+the file itself is the full list. A query for any other method is
+skipped at start with "calling OBJECT METHOD is refused".
+
+Each method on the list was checked in its source: it changes nothing,
+whatever its arguments, and its reply holds no secrets. That leaves out,
+for example, `network.wireless status` (Wi-Fi keys), `service list`
+(command lines) and `qosify get_stats` (it can reset the counters). The
+file also lets programs running as `collectd` make these calls.
 
 To allow another method that only reads, add a file of your own next to
 it; a package update replaces the shipped one:

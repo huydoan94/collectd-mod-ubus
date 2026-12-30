@@ -7,6 +7,11 @@
 				"info"
 			]
 		},
+		"network": {
+			"methods": [
+				"get_proto_handlers"
+			]
+		},
 		"network.device": {
 			"methods": [
 				"status"
@@ -23,40 +28,213 @@
 				"status"
 			]
 		},
+		"dhcp": {
+			"methods": [
+				"ipv4leases",
+				"ipv6leases",
+				"ipv6ra"
+			]
+		},
+		"odhcp6c.*": {
+			"methods": [
+				"get_state",
+				"get_statistics"
+			]
+		},
 		"dnsmasq": {
 			"methods": [
+				"get_leases",
 				"metrics"
 			]
 		},
 		"dnsmasq.*": {
 			"methods": [
+				"get_leases",
 				"metrics"
+			]
+		},
+		"hostapd": {
+			"methods": [
+				"bss_info",
+				"status"
 			]
 		},
 		"hostapd.*": {
 			"methods": [
+				"btwt_list",
 				"get_clients",
-				"get_status"
+				"get_features",
+				"get_sta_ies",
+				"get_status",
+				"list_bans",
+				"wps_status"
+			]
+		},
+		"wpa_supplicant": {
+			"methods": [
+				"bss_info",
+				"status"
 			]
 		},
 		"iwinfo": {
 			"methods": [
 				"assoclist",
-				"info"
+				"countrylist",
+				"devices",
+				"freqlist",
+				"info",
+				"phyname",
+				"survey",
+				"txpowerlist"
 			]
 		},
 		"usteer": {
 			"methods": [
 				"connected_clients",
+				"get_client_info",
+				"get_clients",
+				"get_config",
 				"local_info",
+				"remote_hosts",
 				"remote_info"
+			]
+		},
+		"block": {
+			"methods": [
+				"info",
+				"status"
+			]
+		},
+		"rc": {
+			"methods": [
+				"list"
+			]
+		},
+		"rpc-sys": {
+			"methods": [
+				"packagelist"
+			]
+		},
+		"umdns": {
+			"methods": [
+				"announcements",
+				"browse",
+				"hosts"
+			]
+		},
+		"qosify": {
+			"methods": [
+				"dump",
+				"status"
+			]
+		},
+		"gps": {
+			"methods": [
+				"info"
+			]
+		},
+		"dsl": {
+			"methods": [
+				"metrics",
+				"statistics"
+			]
+		},
+		"babeld": {
+			"methods": [
+				"get_info",
+				"get_neighbours",
+				"get_routes",
+				"get_xroutes"
+			]
+		},
+		"dhcpsnoop": {
+			"methods": [
+				"dump"
+			]
+		},
+		"lxc": {
+			"methods": [
+				"info",
+				"list"
+			]
+		},
+		"wireguard": {
+			"methods": [
+				"status"
+			]
+		},
+		"mwan3": {
+			"methods": [
+				"status"
+			]
+		},
+		"gpsdui": {
+			"methods": [
+				"status"
+			]
+		},
+		"luci": {
+			"methods": [
+				"getBlockDevices",
+				"getBridgePortClients",
+				"getBuiltinEthernetPorts",
+				"getConntrackHelpers",
+				"getConntrackList",
+				"getFeatures",
+				"getInitList",
+				"getLEDs",
+				"getMountPoints",
+				"getOdhcp6cStats",
+				"getRealtimeStats",
+				"getSwconfigFeatures",
+				"getSwconfigPortState",
+				"getTimezones",
+				"getUSBDevices",
+				"getUnixtime",
+				"getVersion"
 			]
 		},
 		"luci-rpc": {
 			"methods": [
 				"getDHCPLeases",
+				"getDUIDHints",
 				"getHostHints",
 				"getNetworkDevices"
+			]
+		},
+		"luci.batadv": {
+			"methods": [
+				"getBatadvInstances"
+			]
+		},
+		"luci.dashboard": {
+			"methods": [
+				"history"
+			]
+		},
+		"luci.lldpd": {
+			"methods": [
+				"getStatus"
+			]
+		},
+		"luci.sfp-info": {
+			"methods": [
+				"list"
+			]
+		},
+		"luci.upnp": {
+			"methods": [
+				"get_status"
+			]
+		},
+		"luci.wireguard": {
+			"methods": [
+				"getWgInstances"
+			]
+		},
+		"luci.yggdrasil": {
+			"methods": [
+				"getPeers"
 			]
 		}
 	}
