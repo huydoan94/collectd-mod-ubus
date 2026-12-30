@@ -27,8 +27,12 @@ maintainer's.
   above are for 0.1/0.2 builds.
 - Read list (2026-12-29, after the upstream review asked for a defined
   list instead of the exclusions): ubusd ACL files for the user
-  `collectd`; host `make check` (unit, 20 integration cases) only; not
-  yet built in the SDK or run on a VM or router.
+  `collectd`; host `make check` (unit, 20 integration cases); x86/64
+  snapshot and 25.12 SDK builds; one run on the x86/64 25.12 VM (package
+  installs the file and the user, an unlisted call refused until an
+  admin's file grants it, a file others can write ignored, and ubusd
+  itself holding a process of user `collectd` to the list). Not yet on a
+  router.
 - Cost: on the host, the reply path for 300 Wi-Fi clients with a lookup
   and three values each takes about 0.2 ms per reply (`make bench`; about
   0.36 ms before the per-reply work was cut). 0.2.4 measured on a filogic
