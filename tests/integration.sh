@@ -808,6 +808,8 @@ case_acl() {
 	start_object other other "$dir/reply.json"
 	start_object own own "$dir/reply.json"
 	start_object loose loose "$dir/reply.json"
+	json clients.json '{"ap0": {"aa:bb:cc:dd:ee:01": {"signal": -61}}}'
+	start_object clients usteer "$dir/clients.json"
 	# A second file adds an object; one for another user and one that
 	# others can write add nothing.
 	cat >"$acl_dir/own.json" <<'ACL'
@@ -826,7 +828,22 @@ ACL
 		printf '    <Value>\n      Path "uptime"\n      Type "uptime"\n    </Value>\n  </Query>\n'
 	}
 	write_conf "$(q granted test get; q added own get; q otheruser other get
-		q loosefile loose get; q notlisted own slow; q unknown system info)"
+		q loosefile loose get; q notlisted own slow; q unknown system info)
+  <Query \"hosts\">
+    Object \"own\"
+    Method \"slow\"
+    <Value name>
+      Path \"*.name\"
+    </Value>
+  </Query>
+  <Query \"sta\">
+    Object \"usteer\"
+    Method \"get\"
+    <Value>
+      Path \"*.*{hosts.name}.signal\"
+      Type \"signal_power\"
+    </Value>
+  </Query>"
 	start_collectd
 	wait_for 10 '[ "$(csv_last added uptime)" = "1234.000000" ]' || fail "no value for the object of the second file"
 	[ "$(csv_last granted uptime)" = "1234.000000" ] || fail "no value for the granted call"
@@ -835,6 +852,9 @@ ACL
 			fail "query $name was not refused"
 		[ -z "$(csv_last "$name" uptime)" ] || fail "refused query $name wrote a value"
 	done
+	# A refused lookup leaves the keys as they are; its users still run.
+	wait_for 10 '[ "$(csv_last sta-ap0-aa_bb_cc_dd_ee_01 signal_power-signal)" = "-61.000000" ]' ||
+		fail "a refused lookup stopped the query that marks it"
 	[ "$(log_count warning "$acl_dir/loose.json is writable by group or others; ignored")" = 1 ] ||
 		fail "no warning for the writable ACL file"
 	start monitor "$host/bin/ubus" -s "$dir/ubus.sock" monitor

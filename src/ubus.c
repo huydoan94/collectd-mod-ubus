@@ -113,6 +113,7 @@ typedef struct {
   size_t values_num;
   walk_part_t *parts; /* the values as walk trees, built on first use */
   size_t parts_num;
+  bool refused; /* no ACL file grants its call: never called */
 } ubus_query_t;
 
 /* One ubus call made for every query asking the same: same Object, Method,
@@ -1620,25 +1621,22 @@ static void *ubus_thread_main(void *arg) {
   return NULL;
 }
 
-/* Drops the queries whose call no ACL file in dir grants. */
-static void queries_drop_refused(const char *dir) {
-  size_t kept = 0;
-
+/* Marks the queries whose call no ACL file in dir grants. They stay in the
+ * list so that marks still find their lookups: those stay empty, which
+ * leaves the matched keys as they are. */
+static void queries_mark_refused(const char *dir) {
   acl_load(dir);
   for (size_t i = 0; i < queries_num; i++) {
     ubus_query_t *q = queries[i];
 
-    if (acl_allows(q->object, q->method)) {
-      queries[kept++] = q;
+    if (acl_allows(q->object, q->method))
       continue;
-    }
+    q->refused = true;
     ERROR("ubus plugin: query \"%s\": calling %s %s is refused: no file in "
           "%s grants it to user \"" UBUS_ACL_USER "\"",
           q->name, q->object, q->method, dir);
     ERROR("ubus plugin: query \"%s\" ignored", q->name);
-    query_free(q);
   }
-  queries_num = kept;
   blob_buf_free(&acl);
 }
 
@@ -1646,10 +1644,12 @@ static int ubus_plugin_init(void) {
   if (conf_failed)
     return -1;
 
-  queries_drop_refused(UBUS_ACL_DIR);
+  queries_mark_refused(UBUS_ACL_DIR);
   for (size_t i = 0; i < queries_num; i++) {
     ubus_query_t *q = queries[i];
 
+    if (q->refused)
+      continue;
     if (query_init(q) != 0) {
       ERROR("ubus plugin: query \"%s\" ignored", q->name);
       continue;
