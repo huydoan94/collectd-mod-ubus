@@ -176,7 +176,7 @@
 +The method to call. Required. Only methods that an ACL file in
 +F</usr/share/acl.d> grants to the user C<collectd> are called; a query for
 +any other method is refused at start. OpenWrt's package installs such a file
-+with common read methods; a further file for the same user allows more.
++with a short list of methods; a further file for the same user allows more.
 +
 +=item B<Args> I<JSON>
 +
@@ -250,7 +250,7 @@
 +only a B<Path> with exactly one B<*> and no marks, and is not dispatched;
 +the table maps the key the B<*> matched to the string found there. Lookup
 +names cannot contain a dot. Example: host names from
-+C<luci-rpc getHostHints>:
++C<luci-rpc getHostHints>, which needs an ACL file that allows it:
 +
 +  <Query "names">
 +    Object "luci-rpc"

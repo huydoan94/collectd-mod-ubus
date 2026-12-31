@@ -51,7 +51,7 @@ To copy into the pull request (adapt the tested list to your own runs):
 > - `patches/960-add-ubus-plugin.patch`: the plugin (`src/ubus.c` and a
 >   path parser in `src/utils/ubus_path/`, MIT) and its build glue.
 >   OpenWrt-only, like iwinfo and dhcpleases.
-> - `Makefile`: new collectd-mod-ubus (libubus, libubox, libblobmsg-json).
+> - `Makefile`: new collectd-mod-ubus (libubus, libblobmsg-json).
 > - `collectd.init`: `ubus_query` UCI sections become `<Query>` blocks;
 >   `collectd.uci`: commented examples.
 >
@@ -59,13 +59,15 @@ To copy into the pull request (adapt the tested list to your own runs):
 > (`["key.with.dots"]`, `[0]`, `[*]`) and `*` for every key, which names
 > each series by the keys it matched. A query can name keys with strings
 > from another call, for example MAC addresses with host names from
-> `luci-rpc getHostHints`: `option path '*.*{names.name}'`. Queries asking
+> `luci-rpc getHostHints` (once the user allows that call):
+> `option path '*.*{names.name}'`. Queries asking
 > the same call share it; a slow object gets at most one call in flight
 > and holds up only its own queries (one thread of the plugin sends the
 > calls and dispatches each reply when it arrives). Only methods on a
-> read list are called: the package installs it as a ubusd ACL file for
-> the user `collectd`, `/usr/share/acl.d/collectd-mod-ubus.json`, and a
-> further file for that user allows more.
+> read list are called: the package installs a short one, core services
+> with numeric replies, as a ubusd ACL file for the user `collectd`,
+> `/usr/share/acl.d/collectd-mod-ubus.json`, and a further file for that
+> user allows more.
 >
 > ```
 > config plugin 'ubus'

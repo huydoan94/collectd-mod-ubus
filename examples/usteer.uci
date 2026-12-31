@@ -14,8 +14,9 @@ config ubus_query 'usteer'
 	list value 'roam-state-machine.kick-count gauge'
 	list value 'bss-transition-response.status-code gauge btm_status'
 
-# Host names instead of MAC addresses (needs LuCI's luci-rpc): uncomment,
-# and mark the client "*" of the query 'usteer' above:
+# Host names instead of MAC addresses (needs LuCI's luci-rpc, and an ACL
+# file that allows getHostHints: see the README): uncomment, and mark the
+# client "*" of the query 'usteer' above:
 # option path '*.*{names.name}'.
 #config ubus_query 'names'
 #	option object 'luci-rpc'

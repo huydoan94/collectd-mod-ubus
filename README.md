@@ -212,6 +212,25 @@ The series becomes `ubus-sta-hostapd.phy1-ap0-phone-1.lan/…` instead of
 renamed host moves to its new name within a minute. MAC addresses match in
 upper or lower case. `getHostHints` needs LuCI installed (`luci-rpc`).
 
+`getHostHints` is not on the plugin's read list, so allow it once with a
+file of your own (see "Which calls are allowed"):
+
+```sh
+cat > /usr/share/acl.d/collectd-names.json <<'EOF'
+{
+	"user": "collectd",
+	"access": {
+		"luci-rpc": { "methods": [ "getHostHints" ] }
+	}
+}
+EOF
+echo /usr/share/acl.d/collectd-names.json >> /etc/sysupgrade.conf
+/etc/init.d/collectd restart
+```
+
+Until then the log says the call is refused, and the series keep their MAC
+addresses.
+
 ## Less typing: a common start
 
 When all values of a query start the same way, write that start once with
@@ -235,29 +254,35 @@ The series names do not change.
 
 The plugin calls only the methods on its read list,
 `/usr/share/acl.d/collectd-mod-ubus.json`. It is a ubus ACL file for the
-user `collectd`, which the package creates. It lists the read methods of
-35 objects from OpenWrt, its packages feed and LuCI, among them `system`,
-`network.device`, `network.interface`, `dhcp`, `dnsmasq`, `hostapd`,
-`iwinfo`, `usteer`, `wireguard`, `mwan3`, `dsl`, `luci` and `luci-rpc`;
-the file itself is the full list. A query for any other method is
-skipped at start with "calling OBJECT METHOD is refused".
+user `collectd`, which the package creates. It is a short starting list
+of core services with numeric replies:
 
-Each method on the list was checked in its source: it changes nothing,
-whatever its arguments, no argument names a file for a root process to
-open, and its reply holds no secrets. That leaves out, for example,
-`network.wireless status` (Wi-Fi keys), `service list` (command lines),
-`qosify get_stats` (it can reset the counters) and `lxc info` (it takes
-a configuration path). The file also lets programs running as
-`collectd` make these calls.
+| Object | Methods |
+| --- | --- |
+| `system` | `info` |
+| `network.device` | `status` |
+| `network.interface.*` | `status` |
+| `odhcp6c.*` | `get_statistics` |
+| `dnsmasq`, `dnsmasq.*` | `metrics` |
+| `hostapd.*` | `get_clients`, `get_status` |
+| `iwinfo` | `assoclist`, `info` |
+| `usteer` | `connected_clients`, `get_clients`, `local_info`, `remote_info` |
 
-To allow another method that only reads, add a file of your own next to
-it; a package update replaces the shipped one:
+A query for any other method is skipped at start with "calling OBJECT
+METHOD is refused". The file also lets programs running as `collectd`
+make these calls.
+
+To allow more, add a file of your own next to it; a package update
+replaces the shipped one. Before you add a method, check that it only
+reads: some change something or start a scan (`iwinfo scan`), and some
+replies hold secrets (`network.wireless status` has the Wi-Fi keys).
 
 ```sh
 cat > /usr/share/acl.d/collectd-local.json <<'EOF'
 {
 	"user": "collectd",
 	"access": {
+		"wireguard": { "methods": [ "status" ] },
 		"hwinfo": { "methods": [ "temps" ] }
 	}
 }

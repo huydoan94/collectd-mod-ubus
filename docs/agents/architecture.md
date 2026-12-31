@@ -46,17 +46,21 @@ its lexer), dot labels taking any character but `.`, `[` and `{`.
   ubusd answers it itself. Reconnect at most once per second. Requests are
   aborted before reuse, before a reconnect and at shutdown; shutdown wakes
   the thread through the pipe and joins it.
-- Read list: at init, queries whose call no ACL file grants are dropped
-  (`queries_drop_refused()`). The files are ubusd's (`/usr/share/acl.d`,
+- Read list: at init, queries whose call no ACL file grants are marked and
+  never called (`queries_mark_refused()`); marks still find their lookups,
+  which stay empty, so keys keep their names. The files are ubusd's (`/usr/share/acl.d`,
   `UBUS_ACL_DIR`), read with `blobmsg_add_json_from_file()`: entries for
   the user `collectd`, object names matched as ubusd does (`*` at the end
   for a prefix, method `*` for all), from files of root (or of the user
   collectd runs as) that no one else can write. ubusd exempts root, so
   the plugin checks; the method names are in no C code. The shipped list
-  is `openwrt/acl.d/collectd-mod-ubus.json` (a method goes in only after
-  its handler was read: no change of state with any arguments, no
-  argument that names a file or socket for a root process to open, no
-  secrets in the reply; `tests/unit.c` names ones left out), which `tools/gen-patch.sh`
+  is `openwrt/acl.d/collectd-mod-ubus.json`, kept short on purpose (the
+  upstream maintainer's wish): core services and usteer, numeric replies;
+  users add the rest in their own file, also `luci-rpc getHostHints` for
+  names. A method goes in only after its handler was read: no change of
+  state with any arguments, no argument that names a file or socket for a
+  root process to open, no secrets in the reply (`tests/unit.c` names
+  ones left out). `tools/gen-patch.sh`
   copies into the package; `packages.patch` installs it and creates the
   user (`BuildPlugin`'s fifth argument).
 - `collectd/build-glue.patch`: autotools, conf and pod changes in collectd's

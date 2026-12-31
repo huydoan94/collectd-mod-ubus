@@ -32,7 +32,8 @@ maintainer's.
   installs the file and the user, an unlisted call refused until an
   admin's file grants it, a file others can write ignored, and ubusd
   itself holding a process of user `collectd` to the list). Not yet on a
-  router.
+  router. Cut from 35 objects to 9 on 2026-12-30 at the maintainer's
+  request; the VM run was with the long list.
 - Cost: on the host, the reply path for 300 Wi-Fi clients with a lookup
   and three values each takes about 0.2 ms per reply (`make bench`; about
   0.36 ms before the per-reply work was cut). 0.2.4 measured on a filogic

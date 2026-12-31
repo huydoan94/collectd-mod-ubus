@@ -454,8 +454,8 @@ static void acl_missing(void) {
   blob_buf_free(&acl);
 }
 
-/* The list the package ships grants what the examples and the README
- * call, and nothing that changes the system. */
+/* The list the package ships grants what the examples call (names for MAC
+ * addresses need the user's own file), and nothing that changes the system. */
 static void acl_shipped(void) {
   char dir[] = "build/unit-acl-XXXXXX";
   char json[32768];
@@ -478,23 +478,30 @@ static void acl_shipped(void) {
       {"system", "info"},
       {"network.device", "status"},
       {"network.interface.wan", "status"},
-      {"network.interface", "dump"},
-      {"dnsmasq", "metrics"},
-      {"usteer", "connected_clients"},
-      {"usteer", "local_info"},
-      {"hostapd.phy0-ap0", "get_clients"},
-      {"hostapd", "status"},
-      {"luci-rpc", "getHostHints"},
-      {"dhcp", "ipv4leases"},
       {"odhcp6c.eth0", "get_statistics"},
-      {"iwinfo", "survey"},
-      {"wireguard", "status"},
-      {"luci.wireguard", "getWgInstances"},
-      {"luci", "getMountPoints"},
-      {"mwan3", "status"},
-      {"dsl", "metrics"},
+      {"dnsmasq", "metrics"},
+      {"dnsmasq.lan", "metrics"},
+      {"hostapd.phy0-ap0", "get_clients"},
+      {"hostapd.phy0-ap0", "get_status"},
+      {"iwinfo", "assoclist"},
+      {"iwinfo", "info"},
+      {"usteer", "connected_clients"},
+      {"usteer", "get_clients"},
+      {"usteer", "local_info"},
+      {"usteer", "remote_info"},
   };
   static const char *const refused[][2] = {
+      /* Only read, but are for the user's own file: not numeric, or not of
+       * a core service. */
+      {"system", "board"},
+      {"network.interface", "dump"},
+      {"iwinfo", "survey"},
+      {"rpc-sys", "packagelist"},
+      {"babeld", "get_routes"},
+      {"wireguard", "status"},
+      {"mwan3", "status"},
+      {"luci", "getMountPoints"},
+      {"luci-rpc", "getHostHints"},
       /* Change something, or do so with the right arguments. */
       {"system", "watchdog"},
       {"network", "restart"},
