@@ -1,5 +1,5 @@
 diff --git a/utils/collectd/Makefile b/utils/collectd/Makefile
-index 500b362..b5595e7 100644
+index 500b362..5e41f74 100644
 --- a/utils/collectd/Makefile
 +++ b/utils/collectd/Makefile
 @@ -206,6 +206,7 @@ COLLECTD_PLUGINS_SELECTED:= \
@@ -15,8 +15,8 @@ index 500b362..b5595e7 100644
   collectd is a small daemon which collects system information periodically
   and provides mechanismns to store the values in a variety of ways.
 +
-+ For OpenWrt module specifics see
-+ https://openwrt.org/docs/guide-user/perf_and_log/statistic.collectd
++  For OpenWrt module specifics see
++  https://openwrt.org/docs/guide-user/perf_and_log/statistic.collectd
  endef
  
  define Package/collectd/config
